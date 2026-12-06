@@ -2,6 +2,8 @@ import logging
 import socket
 import time
 
+from printer_service.printers import UnsupportedSizeError
+
 logger = logging.getLogger(__name__)
 
 # 2000ms window to collect labels for multi-column compositing
@@ -20,13 +22,25 @@ STATUS_BITS = {
 }
 STATUS_ERROR_MASK = 0x01 | 0x02 | 0x04 | 0x08 | 0x80
 
+# Flag keys worst first (MSS Tag severity: danger before info), used to order the
+# comma-joined confirmPrint note and the status snapshot's flags.
+FLAG_ORDER = ["out_of_paper", "out_of_ribbon", "paper_jam", "other_error", "head_opened", "pause", "printing"]
+
+
+def status_flags(code: int, include_printing: bool = True) -> list[str]:
+    """Decode an ESC!? status byte into flag keys, worst first."""
+    names = {name for bit, name in STATUS_BITS.items() if code & bit}
+    if not include_printing:
+        names.discard("printing")
+    return [name for name in FLAG_ORDER if name in names]
+
 
 class PrinterStatusError(RuntimeError):
     """Print failed due to a detected printer status, not just a socket error.
 
     Carries the raw status byte so callers can branch on the specific reason
     (out_of_paper vs paper_jam vs head_opened, ...) instead of only knowing
-    "it failed" — e.g. to map to a dedicated confirmPrint status code later.
+    "it failed" — mapped to the normalized confirmPrint note by worker.failure_note.
     """
 
     def __init__(self, code: int, phase: str):
@@ -223,7 +237,7 @@ def poll_health(address: str, port: int, interval: float = 60.0) -> None:
 def print_batch(address: str, port: int, msg_rx: dict, tsc_bitmap: bytes, count: int, on_printed=None) -> None:
     cmd_prefix = select_print_command(msg_rx)
     if not cmd_prefix:
-        raise ValueError(f"No TSC command for dimensions {msg_rx.get('width')}x{msg_rx.get('height')}")
+        raise UnsupportedSizeError(msg_rx.get('width'), msg_rx.get('height'), "TSC")
     # One PRINT 1,1 job per label (own status verification) instead of a single
     # PRINT 1,count job, so a jam partway through leaves earlier labels confirmed
     # instead of failing the whole batch -- same reasoning as brother.print_labels.

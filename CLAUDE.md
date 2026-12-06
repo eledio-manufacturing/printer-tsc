@@ -35,7 +35,7 @@ Subscribes to an MQTT topic, receives print jobs, downloads the label image, and
 4. Dispatched to printer based on `config.printer.type`:
    - **TSC**: raw TCP socket on `address:port`; TSPL/TSPL2 command built by `printer_service/printers/tsc.py`'s `select_print_command()` which hard-codes BITMAP params for each known `(width, height)` pixel dimension
    - **Brother QL**: USB or TCP via `brother_ql_next`; label size from config
-5. On success/failure, `POST /api/confirmPrint?id=&status=` to MSS (status 1 = ok, 2 = error)
+5. On success/failure, `POST /api/confirmPrint?id=&status=` to MSS (status 1 = ok, 2 = error); failures carry a normalized `note` key from `worker.failure_note()` (spec §7), never raw exception text
 
 ### Configuration
 

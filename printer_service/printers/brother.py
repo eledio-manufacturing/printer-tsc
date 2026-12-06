@@ -8,7 +8,44 @@ from brother_ql.backends.helpers import send, status as query_status
 from brother_ql.exceptions import BrotherQLError
 from brother_ql.raster import BrotherQLRaster
 
+from printer_service.printers import UnsupportedSizeError
+
 logger = logging.getLogger(__name__)
+
+
+# brother_ql error strings (brother_ql/reader.py RESP_ERROR_INFORMATION_1_DEF / _2_DEF)
+# -> normalized flag keys shared with the TSC flags (spec §5 "Brother mapping").
+# None = printer turned off, reported as reachable: false / note "unreachable".
+# Anything not listed maps to "other_error".
+ERROR_FLAGS: dict[str, str | None] = {
+    "No media when printing": "out_of_paper",
+    "End of media (die-cut size only)": "out_of_paper",
+    "Media cannot be fed (also when the media end is detected)": "out_of_paper",
+    "Replace media error": "replace_media",
+    "Tape cutter jam": "cutter_jam",
+    "Cover opened while printing (Except QL-500)": "head_opened",
+    "Printer turned off": None,
+    "Transmission / Communication error": "communication_error",
+    "Expansion buffer full error": "communication_error",
+    "Communication buffer full error (not used)": "communication_error",
+    "Main unit in use (QL-560/650TD/1050)": "busy",
+}
+
+# Worst first (danger, then warning, then info).
+FLAG_ORDER = ["out_of_paper", "replace_media", "cutter_jam", "communication_error", "other_error", "head_opened", "busy"]
+
+
+def error_flags(errors: list[str]) -> tuple[list[str], bool]:
+    """Map brother_ql error strings to (flag keys worst first, printer_turned_off)."""
+    keys = set()
+    turned_off = False
+    for err in errors:
+        key = ERROR_FLAGS.get(err, "other_error")
+        if key is None:
+            turned_off = True
+        else:
+            keys.add(key)
+    return [k for k in FLAG_ORDER if k in keys], turned_off
 
 
 class BrotherStatusError(RuntimeError):
@@ -49,7 +86,7 @@ DPI_600_UPSCALE = {
 def select_brother_label_size(width: int, height: int) -> tuple[str, bool]:
     result = BROTHER_LABEL_SIZES.get((width, height)) or BROTHER_LABEL_SIZES.get((height, width))
     if result is None:
-        raise ValueError(f"No Brother label matches pixel size {width}x{height}")
+        raise UnsupportedSizeError(width, height, "Brother")
     return result
 
 
@@ -102,6 +139,9 @@ def print_labels(label_img: Image.Image, count: int, model: str, identifier: str
         instructions = convert(qlr, [label_img], label_size, cut=True, dpi_600=dpi_600, compress=False, hq=True)
         result = send(instructions, printer_identifier=identifier, blocking=True)
         if not result['did_print']:
+            errors = (result.get('printer_state') or {}).get('errors')
+            if errors:
+                raise BrotherStatusError(errors)
             raise RuntimeError(
                 f"Label {i + 1}/{count} did not confirm printing (printer_state={result['printer_state']})"
             )

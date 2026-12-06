@@ -7,7 +7,7 @@ import requests
 
 from printer_service import imaging, runtime, test_preview
 from printer_service.config import BrotherQlPrinterConfig
-from printer_service.printers import brother, tsc
+from printer_service.printers import UnsupportedSizeError, brother, tsc
 
 logger = logging.getLogger(__name__)
 
@@ -16,21 +16,28 @@ BATCH_WINDOW = 2
 
 print_queue: queue.Queue = queue.Queue()
 
-# MSS /api/confirmPrint only knows status 1 (ok) / 2 (error) today. When it grows
-# dedicated codes per failure reason, map the tsc.STATUS_BITS name here instead of
-# collapsing every failure to 2 — e.g. {"out_of_paper": 3, "paper_jam": 4, ...}.
-TSC_FAILURE_STATUS: dict[str, int] = {}
 
+def failure_note(e: Exception) -> str:
+    """Normalize a print failure to the confirmPrint `note` key (spec §7).
 
-def _confirm_status_for(e: Exception) -> int:
+    Keys reuse the status snapshot's flag names so MSS needs one translation map.
+    Raw exception detail is logged by the caller, never sent.
+    """
     if isinstance(e, tsc.PrinterStatusError):
-        for bit, name in tsc.STATUS_BITS.items():
-            if e.code & bit and name in TSC_FAILURE_STATUS:
-                return TSC_FAILURE_STATUS[name]
-    return 2
+        return ",".join(tsc.status_flags(e.code, include_printing=False)) or "other_error"
+    if isinstance(e, brother.BrotherStatusError):
+        flags, turned_off = brother.error_flags(e.errors)
+        if turned_off or not e.errors:
+            flags = ["unreachable"] + flags
+        return ",".join(flags) or "other_error"
+    if isinstance(e, UnsupportedSizeError):
+        return f"unsupported_size:{e.width}x{e.height}"
+    if isinstance(e, OSError):  # socket errors/timeouts, no status reply, USBError
+        return "unreachable"
+    return "other_error"
 
 
-def _confirm_all(print_ids: list, status: int, note: str | None = None) -> None:
+def confirm_all(print_ids: list, status: int, note: str | None = None) -> None:
     cfg = runtime.config
     auth = (cfg.mss.auth.username, cfg.mss.auth.password)
     note_qs = f'&note={quote_plus(note)}' if note else ''
@@ -60,7 +67,7 @@ def _print_batch(batch: list) -> None:
         title = f"TEST batch x{count} {job['width']}x{job['height']} {job['url']}"
         test_preview.show_test_window(label_img, title)
         logger.info("TEST MODE: displayed %s", title)
-        _confirm_all(print_ids, status=1)
+        confirm_all(print_ids, status=1)
         return
 
     if isinstance(cfg.printer, BrotherQlPrinterConfig):
@@ -73,7 +80,7 @@ def _print_batch(batch: list) -> None:
         def _on_printed(i: int) -> None:
             nonlocal confirmed
             logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
-            _confirm_all([print_ids[i]], status=1)
+            confirm_all([print_ids[i]], status=1)
             confirmed = i + 1
 
         try:
@@ -84,14 +91,14 @@ def _print_batch(batch: list) -> None:
                 "Error printing to Brother QL after %d/%d labels (url=%s): %s",
                 confirmed, count, job['url'], e,
             )
-            _confirm_all(print_ids[confirmed:], status=2, note=str(e))
+            confirm_all(print_ids[confirmed:], status=2, note=failure_note(e))
     else:
         confirmed = 0
 
         def _on_printed(i: int) -> None:
             nonlocal confirmed
             logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
-            _confirm_all([print_ids[i]], status=1)
+            confirm_all([print_ids[i]], status=1)
             confirmed = i + 1
 
         try:
@@ -102,12 +109,12 @@ def _print_batch(batch: list) -> None:
                 "Error printing to TSC after %d/%d labels (url=%s): %s",
                 confirmed, count, job['url'], e,
             )
-            _confirm_all(print_ids[confirmed:], status=_confirm_status_for(e), note=str(e))
+            confirm_all(print_ids[confirmed:], status=2, note=failure_note(e))
 
 
 def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
     # jobs may contain the same job repeated (batch padded to n_cols) -> dedupe
-    # so _confirm_all doesn't POST /api/confirmPrint more than once per id.
+    # so confirm_all doesn't POST /api/confirmPrint more than once per id.
     print_ids = list(dict.fromkeys(j['print_id'] for j in jobs if j['print_id']))
     cfg = runtime.config
 
@@ -126,7 +133,7 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
             out_path = f"test_multi_column_{int(time.time())}.png"
             composite_img.save(out_path)
             logger.info("TEST MODE: saved composite to %s", out_path)
-            _confirm_all(print_ids, status=1)
+            confirm_all(print_ids, status=1)
             return
 
         bitmaps = [imaging.to_bitmap_bytes(img) for img in images] if margin_px \
@@ -134,10 +141,10 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
 
         tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
         logger.info("Multi-column print OK: %d labels, print_ids=%s", len(print_ids), print_ids)
-        _confirm_all(print_ids, status=1)
+        confirm_all(print_ids, status=1)
     except Exception as e:
         logger.error("Error printing multi-column to TSC (print_ids=%s): %s", print_ids, e)
-        _confirm_all(print_ids, status=_confirm_status_for(e), note=str(e))
+        confirm_all(print_ids, status=2, note=failure_note(e))
 
 
 def print_worker() -> None:

@@ -120,7 +120,7 @@ Before fetching, `message_handle` checks an in-process cache keyed on `(url, wid
 
 - TTL is currently **5 seconds** (`cache.CACHE_TTL`) — a cache hit inside that window skips the HTTP fetch and the PCX/bitmap conversion entirely, going straight to the print queue.
 - Cache is a plain in-memory dict guarded by a `threading.Lock` — lost on process restart, not shared across processes, not size-bounded (relies on the short TTL to keep it from growing unbounded; entries are only evicted lazily on next lookup, not proactively).
-- A cache miss fetches + converts the image (`imaging.fetch_image`), stores the result, and only *then* enqueues the job. If the fetch fails, a `confirmPrint?status=2` is POSTed immediately (if there's a `print_id`) and the message is dropped — it never reaches the print queue.
+- A cache miss fetches + converts the image (`imaging.fetch_image`), stores the result, and only *then* enqueues the job. If the fetch fails, a `confirmPrint?status=2&note=image_fetch_failed` is POSTed immediately (if there's a `print_id`) and the message is dropped — it never reaches the print queue.
 
 ### 3. Image fetch and conversion (`printer_service/imaging.py`)
 
@@ -146,13 +146,13 @@ All print jobs pass through a single `queue.Queue` (`worker.print_queue`) consum
 - **TEST_MODE**: shows the image in a Tk window, confirms all `print_id`s with status 1, returns — no real printer touched.
 - **Brother QL**: calls `brother.print_labels`, one physical print job per label in the batch (not a single multi-image raster job — a prior single-stream approach jammed reliably on the trailing cut). Confirms each `print_id` to MSS **as soon as that specific label finishes**, via an `on_printed(i)` callback, so a jam partway through a batch of N leaves the already-printed labels correctly confirmed instead of all-or-nothing.
 - **TSC**: same shape via `tsc.print_batch` — one `PRINT 1,1` TSPL job per label, same per-label confirm callback, same reasoning.
-- On exception, confirms the *remaining unconfirmed* `print_id`s (`print_ids[confirmed:]`) with status 2 and the exception text as `note`.
+- On exception, confirms the *remaining unconfirmed* `print_id`s (`print_ids[confirmed:]`) with status 2 and a normalized reason key as `note` (`worker.failure_note`, see section 7).
 
 `_print_multi_column` confirms all (deduplicated) `print_id`s in the batch together — it's a single physical print job, so there's no meaningful partial-success point.
 
 ### 5. TSC printer protocol details (`printer_service/printers/tsc.py`)
 
-**Label size table.** `select_print_command(data)` is a hard-coded `if/elif` chain matching exact `(width, height)` pixel pairs to a TSPL command prefix (`DENSITY`/`SPEED`/`SIZE`/`GAP`/`CLS`/`BITMAP ...`). There is no fallback or generic path — an unrecognized `(width, height)` returns `None`, and the worker raises `ValueError("No TSC command for dimensions WxH")`. **Adding a new label size means adding a new `elif` branch here** (see `CLAUDE.md`'s "Adding a new TSC label size" section; TSPL parameter reference is `doc/TSPL_TSPL2_Programming.pdf`).
+**Label size table.** `select_print_command(data)` is a hard-coded `if/elif` chain matching exact `(width, height)` pixel pairs to a TSPL command prefix (`DENSITY`/`SPEED`/`SIZE`/`GAP`/`CLS`/`BITMAP ...`). There is no fallback or generic path — an unrecognized `(width, height)` returns `None`, and `print_batch` raises `UnsupportedSizeError` (confirmed with note `unsupported_size:WxH`). **Adding a new label size means adding a new `elif` branch here** (see `CLAUDE.md`'s "Adding a new TSC label size" section; TSPL parameter reference is `doc/TSPL_TSPL2_Programming.pdf`).
 
 **Send throttling (`_send_throttled`, `SEND_CHUNK_SIZE=512`, `SEND_CHUNK_DELAY=0.05s`).** Sending the whole BITMAP payload in one `sendall()` was found (via repeated identical test prints) to intermittently corrupt/shift the printed image — content-independent, and only observed after moving from a switched Ethernet link to a direct Pi↔printer link. Working theory: a switch's store-and-forward behavior was incidentally pacing the data; without it, the host can burst faster than the printer's receive pipeline drains, corrupting data somewhere below the TCP layer (invisible to Ethernet error counters). Sending in small paced chunks emulates that pacing in software.
 
@@ -164,7 +164,7 @@ All print jobs pass through a single `queue.Queue` (`worker.print_queue`) consum
 
 Status byte bit meaning (`STATUS_BITS`): `head_opened`, `paper_jam`, `out_of_paper`, `out_of_ribbon`, `pause`, `printing`, `other_error` — combinable bitmask, e.g. `0x0B` = ribbon+jam+head. `pause`/`printing` alone are not failures.
 
-**`PrinterStatusError`** carries the raw status byte and which phase (`pre_print`/`post_print`) it was detected in, so callers can eventually branch per failure reason. Today, `worker._confirm_status_for` always collapses to MSS status `2` (generic error) because MSS's `confirmPrint` API doesn't yet have per-reason codes — `worker.TSC_FAILURE_STATUS` is an empty dict ready to be filled in (`{"out_of_paper": 3, ...}`) once MSS grows those codes.
+**`PrinterStatusError`** carries the raw status byte and which phase (`pre_print`/`post_print`) it was detected in. `worker.failure_note` decodes it with `tsc.status_flags` into the comma-joined flag keys sent as the confirmPrint `note` (worst first, `tsc.FLAG_ORDER`). The MSS status stays `2`.
 
 **Background health poll (`poll_health`)**: independent of any print job, queries status every `health_poll_interval` seconds and logs on *change* only (not every poll), distinguishing "unreachable" (socket-level failure) from a reported status code. Currently log-only — no live notification sink exists yet (flagged as a TODO in the code: candidates are an MQTT publish on the existing broker connection, or a new MSS endpoint).
 
@@ -177,12 +177,22 @@ The one currently-configured multi-column size, `(106, 106)` px, is a 6-column t
 - `BROTHER_LABEL_SIZES`: pixel-size table mapping `(width, height)` (checked in both orientations) to `brother_ql`'s label-size string + a `dpi_600` flag.
 - `DPI_600_UPSCALE`: two known sizes get resized via Lanczos to a 2x pixel size before printing, to drive the printer at 600dpi instead of 300dpi for those specific label dimensions.
 - USB device reset: for `usb://` identifiers, finds the device by vendor ID (`0x04f9`, Brother's USB vendor ID) and calls `dev.reset()` before printing, then sleeps 1s for the device to re-enumerate.
+- `ERROR_FLAGS` / `error_flags`: map `brother_ql` error strings to the normalized flag keys shared with TSC (`out_of_paper`, `replace_media`, `cutter_jam`, `head_opened`, `communication_error`, `busy`, `other_error`; "Printer turned off" means unreachable).
 - `check_status`: queries printer status via `brother_ql`'s `status()` helper and raises `BrotherStatusError` only on an explicit error reported by the printer. Network (`tcp://`) identifiers don't support this status query in `brother_ql_next` (SNMP-only, unimplemented) so it's skipped for those. The query itself is known to be flaky over USB on this printer (`"Received no data"` even when printing right after works fine) — a failed *query* is only logged, never treated as a print-blocking failure; only an actual reported error byte aborts the job.
-- `print_labels`: one independent raster job per label in the batch (own invalidate/initialize/cut cycle each) — a single multi-image raster stream was found to jam reliably on the trailing cut. Stops and raises as soon as one label's `send()` result reports `did_print: False`, so the worker's confirm logic only marks the labels that actually printed.
+- `print_labels`: one independent raster job per label in the batch (own invalidate/initialize/cut cycle each) — a single multi-image raster stream was found to jam reliably on the trailing cut. Stops and raises as soon as one label's `send()` result reports `did_print: False` (as `BrotherStatusError` when the read-back printer state carries errors), so the worker's confirm logic only marks the labels that actually printed.
 
 ### 7. Confirming outcomes to MSS
 
-Every successful or failed label eventually triggers `POST {mss.hostname}/api/confirmPrint?id={print_id}&status={1|2}[&note=...]`, using MSS basic auth. `status=1` = printed OK, `status=2` = failed (currently the *only* failure code in use — see the `TSC_FAILURE_STATUS` note above). `note` is the URL-encoded exception message, added so a human looking at MSS print history can see *why* a print failed (jam, timeout, HTTP fetch error, etc.) without needing to go dig in the service's log file (see git history: `5cb4d9a feat(mss): send note on confirmPrint failures`).
+Every successful or failed label eventually triggers `POST {mss.hostname}/api/confirmPrint?id={print_id}&status={1|2}[&note=...]`, using MSS basic auth. `status=1` = printed OK, `status=2` = failed (the only failure code). On failure `note` is a normalized reason key (`worker.failure_note`, spec `doc/MSS_PRINTER_VIEW_DATA.md` §7) that MSS translates and groups by; the raw exception text stays in the service log:
+
+| `note` | Cause |
+|---|---|
+| `head_opened`, `paper_jam`, `out_of_paper`, `out_of_ribbon`, `pause`, `other_error` | TSC `PrinterStatusError` bits, several comma-joined worst first |
+| `unreachable` | socket/USB `OSError`, no status reply, Brother "Printer turned off" |
+| `image_fetch_failed` | image download / conversion failed (`mqtt.message_handle`) |
+| `unsupported_size:WxH` | `UnsupportedSizeError`: no TSC command / Brother label for the pixel size |
+| `out_of_paper`, `replace_media`, `cutter_jam`, `head_opened`, `communication_error`, `busy`, `other_error` | `BrotherStatusError`, mapped by `brother.error_flags` |
+| `other_error` | any other exception |
 
 Jobs sourced from ERP (relative `url`, no `printHistoryId`) never get a confirm call — there's no MSS print-history row for them to update.
 
@@ -195,5 +205,5 @@ Setting `TEST_MODE=1` (or `true`) in the environment before starting the process
 - **Cache is per-process, in-memory, unbounded except by TTL** — restarting the service always re-fetches; very bursty distinct URLs are never evicted proactively, only lazily overwritten/ignored on next lookup after TTL expiry.
 - **Label size tables are exhaustive hard-coded lists**, not computed from physical dimensions — every new label size/tape needs a code change and deploy in both `printers/tsc.py` (TSC) and `printers/brother.py` (Brother).
 - **TSC gap-sensor calibration is stored on the printer itself**, independent of the `SIZE`/`GAP` sent per job — swapping tape rolls without recalibrating can silently truncate prints past the *old* tape's memorized length. `_tools/calibrate.py` is a one-off script to run after a tape swap: sends `SIZE`/`GAP`/`GAPDETECT` so the printer re-learns real physical length/gap from the sensor.
-- **Failure granularity is currently flat** — both TSC and Brother failures collapse to MSS `status=2`; the richer `PrinterStatusError`/`BrotherStatusError` reasons are logged and put in the `note` field, but aren't yet mapped to distinct MSS status codes (would need MSS API support first).
+- **Failure granularity lives in `note`** — both TSC and Brother failures use MSS `status=2`; the reason is the normalized `note` key (section 7).
 - **No automated tests, no linter** configured for this repo (per `CLAUDE.md`).
