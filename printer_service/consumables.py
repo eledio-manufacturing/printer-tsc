@@ -7,8 +7,8 @@ monotonic counters that MSS turns into an estimate against the roll capacity:
   row, padding duplicates included).
 - `ribbonMm` += label height + gap per printed row (TSC only).
 
-Both survive restarts in a small JSON state file (`STATE_PATH`, next to
-`config/config.yaml`, relative to the working directory like the config). It
+Both survive restarts in a small JSON state file (`STATE_PATH`,
+`config/state.json` next to `config/config.yaml`). It
 also keeps the last detected roll change and the last printed media, both
 published in the status snapshot.
 """
@@ -21,7 +21,9 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-STATE_PATH = Path("config/state.json")
+# Next to config.yaml, resolved from the package location like config.CONFIG_PATH,
+# so it doesn't depend on the working directory.
+STATE_PATH = Path(__file__).resolve().parent.parent / "config" / "state.json"
 
 # Flag cleared on a reachable reading -> roll-change cause, most specific first.
 MEDIA_CHANGE_CAUSES = [

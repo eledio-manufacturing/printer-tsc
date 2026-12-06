@@ -50,7 +50,7 @@ def send(client, cfg, payload, timeout=25):
     """Deliver a cmd like paho would; wait for the final (non-received) result."""
     raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     n = len(client.on(RESULT_TOPIC))
-    commands.handle(client, cfg, SimpleNamespace(payload=raw))
+    commands.handle(client, cfg, SimpleNamespace(retain=False, payload=raw))
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         results = client.on(RESULT_TOPIC)[n:]
@@ -100,10 +100,10 @@ def test_restart_brother_usb_reset(monkeypatch):
     client = FakeClient()
     status.init(client, cfg)
     resets = []
-    monkeypatch.setattr(brother, "reset_usb", lambda: resets.append(1) or True)
+    monkeypatch.setattr(brother, "reset_usb", lambda ident: resets.append(ident) or True)
     assert [r["status"] for r in send(client, cfg, {"request_id": "b", "cmd": "restart"})] == ["received", "ok"]
-    assert resets == [1]
-    monkeypatch.setattr(brother, "reset_usb", lambda: False)
+    assert resets == ["usb://0x04f9:0x2015"]
+    monkeypatch.setattr(brother, "reset_usb", lambda ident: False)
     assert send(client, cfg, {"request_id": "b2", "cmd": "restart"})[-1]["status"] == "error"
 
 
@@ -122,7 +122,7 @@ def test_restart_service_received_only_then_exec(client, tsc_config, monkeypatch
     monkeypatch.setattr(commands.os, "execv", fake_execv)
     monkeypatch.setattr(commands.logging, "shutdown", lambda: None)
     commands.handle(client, tsc_config, SimpleNamespace(
-        payload=b'{"request_id": "s", "cmd": "restart", "target": "service"}'))
+        retain=False, payload=b'{"request_id": "s", "cmd": "restart", "target": "service"}'))
     end = time.monotonic() + 5
     while not execs and time.monotonic() < end:
         time.sleep(0.05)
@@ -152,7 +152,7 @@ def test_test_print_failure_reports_note(client, tsc_config, fake_tsc, print_wor
 
 
 def test_unknown_cmd_single_error(client, tsc_config):
-    commands.handle(client, tsc_config, SimpleNamespace(payload=b'{"request_id": "u", "cmd": "bogus"}'))
+    commands.handle(client, tsc_config, SimpleNamespace(retain=False, payload=b'{"request_id": "u", "cmd": "bogus"}'))
     time.sleep(0.1)
     results = client.on(RESULT_TOPIC)
     assert len(results) == 1
@@ -160,7 +160,7 @@ def test_unknown_cmd_single_error(client, tsc_config):
 
 
 def test_invalid_json_error_with_null_request_id(client, tsc_config):
-    commands.handle(client, tsc_config, SimpleNamespace(payload=b"{"))
+    commands.handle(client, tsc_config, SimpleNamespace(retain=False, payload=b"{"))
     assert client.on(RESULT_TOPIC)[-1]["request_id"] is None
     assert client.on(RESULT_TOPIC)[-1]["status"] == "error"
 
@@ -191,5 +191,12 @@ def test_on_connect_publishes_service_online(tsc_config, client):
 
 def test_results_dropped_while_disconnected(client, tsc_config):
     client.connected = False
-    commands.handle(client, tsc_config, SimpleNamespace(payload=b'{"request_id": "d", "cmd": "bogus"}'))
+    commands.handle(client, tsc_config, SimpleNamespace(retain=False, payload=b'{"request_id": "d", "cmd": "bogus"}'))
     assert client.on(RESULT_TOPIC) == []
+
+
+def test_retained_command_ignored(client, tsc_config, fake_tsc):
+    commands.handle(client, tsc_config, SimpleNamespace(
+        retain=True, payload=b'{"request_id": "old", "cmd": "restart"}'))
+    time.sleep(0.2)
+    assert client.on(RESULT_TOPIC) == [] and fake_tsc.restarts == 0

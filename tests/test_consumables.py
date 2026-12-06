@@ -38,14 +38,15 @@ def test_single_column_counts_label_and_ribbon_per_label(tsc_config, fake_tsc, p
     assert len(fake_tsc.prints) == 3
 
 
-def test_multi_column_counts_padding_and_ribbon_per_row(tsc_config, fake_tsc, print_worker):
+def test_multi_column_partial_row_counts_blank_cells_and_ribbon_per_row(tsc_config, fake_tsc, print_worker):
     for i in range(4):
-        print_worker.put(_job(106, 106, f"m{i}"))  # 6-col tape: 4 jobs padded to 6
+        print_worker.put(_job(106, 106, f"m{i}"))  # 6-col tape: 4 labels + 2 blank cells
     assert _wait(lambda: counters()["labelsPrinted"] == 6)
     time.sleep(0.5)
-    assert counters() == {"labelsPrinted": 6, "ribbonMm": round(9.5 + 2.57)}  # one row
+    assert counters() == {"labelsPrinted": 6, "ribbonMm": round(9.5 + 2.57)}  # whole row consumed, one row of ribbon
     assert consumables.snapshot_fields()["lastMedia"] == {"widthMm": 71.95, "heightMm": 9.5, "gapMm": 2.57}
     assert len(fake_tsc.prints) == 1
+    assert fake_tsc.prints[0].count(b"BITMAP ") == 4  # blank cells aren't printed, just fed
 
 
 def test_failed_print_counts_nothing(tsc_config, fake_tsc, print_worker):
@@ -149,3 +150,14 @@ def test_unreachable_reading_does_not_reset_detection(client, fake_tsc, monkeypa
     fake_tsc.code = 0x00
     status.refresh()
     assert consumables.snapshot_fields()["lastMediaChange"]["cause"] == "ribbon_restored"
+
+
+def test_default_state_path_next_to_config():
+    """Fresh interpreter: the autouse fixture patches STATE_PATH in this process."""
+    import subprocess
+    import sys
+    code = ("from printer_service import config, consumables; "
+            "print(consumables.STATE_PATH.is_absolute(), consumables.STATE_PATH.parent == config.CONFIG_PATH.parent)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         cwd="/", env={"PYTHONPATH": str(consumables.Path(consumables.__file__).resolve().parents[1])})
+    assert out.stdout.split() == ["True", "True"]

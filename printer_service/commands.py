@@ -85,6 +85,11 @@ def _reply(client, request_id, status_: str, error: str | None = None):
 
 def handle(client, config, message) -> None:
     """paho callback for `<topicName>/cmd`."""
+    if message.retain:
+        # A retained command would be replayed on every (re)subscribe -- e.g. a
+        # restart loop. MSS publishes commands with retain=0.
+        logger.warning("Ignoring retained command: %r", message.payload[:500])
+        return
     try:
         request_id, cmd, msg = parse(message.payload)
     except CommandError as e:
@@ -120,7 +125,7 @@ def _restart_printer() -> None:
         raise CommandError("printer busy printing")
     try:
         if isinstance(printer, BrotherQlPrinterConfig):
-            if not brother.reset_usb():
+            if not brother.reset_usb(printer.identifier):
                 raise CommandError("Brother printer not found on USB")
         else:
             tsc.restart(printer.address, printer.port)

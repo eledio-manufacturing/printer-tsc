@@ -190,3 +190,12 @@ def test_brother_query_flags_no_device(monkeypatch):
     from printer_service.printers import brother
     monkeypatch.setattr(brother.usb.core, "find", lambda **kw: None)
     assert brother.query_flags("QL-500", "usb://0x04f9:0x2015") == (False, [])
+
+
+def test_brother_usb_lookup_matches_configured_vendor_product(monkeypatch):
+    from printer_service.printers import brother
+    finds = []
+    monkeypatch.setattr(brother.usb.core, "find", lambda **kw: finds.append(kw))
+    assert brother.query_flags("QL-500", "usb://0x04f9:0x2015") == (False, [])
+    assert brother.reset_usb("usb://0x04f9:0x2015") is False
+    assert finds == [{"idVendor": 0x04f9, "idProduct": 0x2015}] * 2

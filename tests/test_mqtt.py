@@ -99,7 +99,7 @@ class StartupClient(FakeClient):
     def reconnect_delay_set(self, min_delay, max_delay):
         pass
 
-    def connect(self, host, port):
+    def connect_async(self, host, port):
         self.connected_at = time.monotonic()
 
 

@@ -6,7 +6,7 @@ from urllib.parse import quote_plus
 import requests
 
 from printer_service import consumables, imaging, runtime, status, test_preview
-from printer_service.config import BrotherQlPrinterConfig
+from printer_service.config import BrotherQlPrinterConfig, TscPrinterConfig
 from printer_service.printers import UnsupportedSizeError, brother, device_lock, tsc
 
 logger = logging.getLogger(__name__)
@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 BATCH_WINDOW = 2
 
 print_queue: queue.Queue = queue.Queue()
+
+
+# (connect, read) seconds for confirmPrint. Without it a hung MSS blocks the print
+# worker (or the MQTT loop, for fetch failures) forever.
+CONFIRM_TIMEOUT = (5, 15)
 
 
 def failure_note(e: Exception) -> str:
@@ -32,6 +37,8 @@ def failure_note(e: Exception) -> str:
         return ",".join(flags) or "other_error"
     if isinstance(e, UnsupportedSizeError):
         return f"unsupported_size:{e.width}x{e.height}"
+    if isinstance(e, tsc.BitmapSizeError):
+        return "image_size_mismatch"
     if isinstance(e, OSError):  # socket errors/timeouts, no status reply, USBError
         return "unreachable"
     return "other_error"
@@ -44,10 +51,14 @@ def confirm_all(print_ids: list, status: int, note: str | None = None) -> None:
     for pid in print_ids:
         if pid:
             try:
-                requests.post(
+                r = requests.post(
                     url=f'{cfg.mss.hostname}/api/confirmPrint?id={pid}&status={status}{note_qs}',
                     auth=auth,
+                    timeout=CONFIRM_TIMEOUT,
                 )
+                # A rejected confirm (401, 5xx) used to be logged as "sent" -- MSS then
+                # shows the job as pending forever while the log claims it was confirmed.
+                r.raise_for_status()
                 logger.debug("confirmPrint id=%s status=%d note=%r sent", pid, status, note)
             except Exception as e:
                 logger.error("confirmPrint failed for id=%s status=%d: %s", pid, status, e)
@@ -137,8 +148,7 @@ def _print_batch(batch: list) -> None:
 
 
 def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
-    # jobs may contain the same job repeated (batch padded to n_cols) -> dedupe
-    # so confirm_all doesn't POST /api/confirmPrint more than once per id.
+    # Dedupe so confirm_all doesn't POST /api/confirmPrint more than once per id.
     print_ids = list(dict.fromkeys(j['print_id'] for j in jobs if j['print_id']))
     cfg = runtime.config
 
@@ -153,7 +163,10 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
             images = [imaging.inset_margin(img, margin_px) for img in images]
 
         if test_preview.TEST_MODE:
-            composite_img, _ = imaging.compose_columns(images, mc_cfg['gap_px'])
+            # Pad preview with blank cells so it shows the full physical row.
+            blank = imaging.Image.new('L', images[0].size, color=255)
+            preview = images + [blank] * (mc_cfg['cols'] - len(images))
+            composite_img, _ = imaging.compose_columns(preview, mc_cfg['gap_px'])
             out_path = f"test_multi_column_{int(time.time())}.png"
             composite_img.save(out_path)
             logger.info("TEST MODE: saved composite to %s", out_path)
@@ -166,9 +179,10 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
 
         with device_lock:
             tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
-        # Every column is printed, padding duplicates included; the row uses ribbon once.
+        # The whole die-cut row feeds out: every column is a consumed label, blank
+        # (unused) cells of a partial row included; the row uses ribbon once.
         media = tsc.media_of(mc_cfg['tspl_size'], mc_cfg['tspl_gap'])
-        consumables.add_printed(len(jobs), (jobs[0]['width'], jobs[0]['height']), media['heightMm'] + media['gapMm'], media)
+        consumables.add_printed(mc_cfg['cols'], (jobs[0]['width'], jobs[0]['height']), media['heightMm'] + media['gapMm'], media)
         logger.info("Multi-column print OK: %d labels, print_ids=%s", len(print_ids), print_ids)
         confirm_all(print_ids, status=1)
         _notify(jobs, None)
@@ -178,12 +192,27 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
         _notify(jobs, e)
 
 
+def _multi_column_cfg(width: int, height: int) -> dict | None:
+    # Multi-column tape layouts are TSC-only. Without this check a Brother config hit
+    # tsc.print_multi_column for these sizes and failed on the missing printer address.
+    if not isinstance(runtime.config.printer, TscPrinterConfig):
+        return None
+    return tsc.MULTI_COLUMN_SIZES.get((width, height))
+
+
 def print_worker() -> None:
+    # A job pulled off the queue during a batching window that belongs to a different
+    # batch. It is processed first on the next iteration -- put() would send it to the
+    # tail of the queue, behind everything that arrived in the meantime.
+    held = None
     while True:
         try:
-            job = print_queue.get()
+            if held is not None:
+                job, held = held, None
+            else:
+                job = print_queue.get()
             w, h = job['width'], job['height']
-            mc_cfg = tsc.MULTI_COLUMN_SIZES.get((w, h))
+            mc_cfg = _multi_column_cfg(w, h)
 
             if mc_cfg:
                 n_cols = mc_cfg['cols']
@@ -195,18 +224,17 @@ def print_worker() -> None:
                         break
                     try:
                         next_job = print_queue.get(timeout=remaining)
-                        if next_job['width'] == w and next_job['height'] == h:
-                            batch.append(next_job)
-                        else:
-                            print_queue.put(next_job)
-                            break
                     except queue.Empty:
                         break
-                # Pad to n_cols by repeating last label
-                while len(batch) < n_cols:
-                    batch.append(batch[-1])
-                if len(batch) > len(set(j['url'] for j in batch)):
-                    logger.debug("Multi-column: padded to %d cols (%d unique labels)", n_cols, len(set(j['url'] for j in batch)))
+                    if next_job['width'] == w and next_job['height'] == h:
+                        batch.append(next_job)
+                    else:
+                        held = next_job
+                        break
+                # Partial row: print only the received labels; remaining columns
+                # stay blank (each BITMAP is placed at its own column offset after CLS).
+                if len(batch) < n_cols:
+                    logger.debug("Multi-column: partial row %d/%d cols", len(batch), n_cols)
                 _print_multi_column(batch, mc_cfg)
             else:
                 # Group jobs by (url, width, height) instead of requeuing a mismatch
@@ -223,6 +251,12 @@ def print_worker() -> None:
                     try:
                         next_job = print_queue.get(timeout=remaining)
                     except queue.Empty:
+                        break
+                    if _multi_column_cfg(next_job['width'], next_job['height']):
+                        # Multi-column sizes have no single-label TSPL command: grouped
+                        # here they went to _print_batch and failed. Close this window and
+                        # let the next iteration start a multi-column row with it.
+                        held = next_job
                         break
                     next_key = (next_job['url'], next_job['width'], next_job['height'])
                     groups.setdefault(next_key, []).append(next_job)

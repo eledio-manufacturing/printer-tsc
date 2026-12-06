@@ -242,7 +242,7 @@ Neither TSC nor Brother QL reports remaining labels or ribbon length. TSC report
 
 - **MSS** stores roll capacity per printer: `Printer.labelsCapacity` (pcs) and `Printer.ribbonCapacityM`, entered when a roll is loaded. New columns (§10), edited on the existing `/printer` page.
 - **Service** keeps persistent monotonic counters (never reset):
-  - `labelsPrinted` += 1 per printed label. A multi-column print counts `cols` labels per row, including padding duplicates (the batch is padded to `n_cols` and those labels are physically printed).
+  - `labelsPrinted` += 1 per printed label. A multi-column print counts `cols` labels per row, including the blank cells of a partial row (unused columns stay blank, but the whole die-cut row is fed, so those stickers are consumed).
   - `ribbonMm` += (label height + gap) mm per printed **row**, not per label — a 6-up row uses ribbon once (TSC only).
   - Counters must survive service restart (persist to a small state file).
 - **Roll change detection**: when `head_opened` → closed (`cause: "head_closed"`), `out_of_paper` clears (`"paper_restored"`) or `out_of_ribbon` clears (`"ribbon_restored"`), the service overwrites `lastMediaChange` in the status snapshot with the time, cause and current counter values, and persists it with the counters. No separate event stream — MSS does not have to listen to anything beyond the retained status.
@@ -317,10 +317,11 @@ POST /api/confirmPrint?id=266&status=2&note=paper_jam
 
 | `note` | Source | Suggested text |
 |---|---|---|
-| `head_opened`, `paper_jam`, `out_of_paper`, `out_of_ribbon`, `pause`, `other_error` | `tsc.STATUS_BITS` of `PrinterStatusError` (several → comma-joined, worst first) | as in §5 |
+| `head_opened`, `paper_jam`, `out_of_paper`, `out_of_ribbon`, `pause`, `other_error` | `tsc.STATUS_BITS` of `PrinterStatusError` (several → comma-joined, worst first). A printer paused before the job is sent fails with `pause`; a pause after sending is confirmed as printed (the label prints on resume). | as in §5 |
 | `unreachable` | TSC socket `OSError` / no status reply | Tiskárna nedostupná |
 | `image_fetch_failed` | image download / conversion failed | Nepodařilo se stáhnout štítek |
 | `unsupported_size:WxH` | no TSC / Brother command for the dimensions | Nepodporovaný rozměr WxH |
+| `image_size_mismatch` | downloaded label image doesn't match the size the job declares (TSC bitmap check before sending) | Štítek má jiný rozměr než tiskárna |
 | Brother flag keys | `BrotherStatusError`, mapped as in §5, joined | as in §5 |
 
 Keys reuse the `flags` names from the status snapshot, so one map in MSS covers both. Raw exception detail stays in the service log. `status` stays 1 / 2; `worker.TSC_FAILURE_STATUS` (planned per-reason status codes) is dropped.

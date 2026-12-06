@@ -50,7 +50,7 @@ def test_image_fetch_failed(monkeypatch, tsc_config):
     confirmed = []
     monkeypatch.setattr(mqtt, "fetch_image", lambda url: (_ for _ in ()).throw(ValueError("404")))
     monkeypatch.setattr(worker, "confirm_all", lambda ids, status, note=None: confirmed.append((ids, status, note)))
-    msg = SimpleNamespace(payload=b'{"url": "https://mss/x.png", "width": 584, "height": 280, "printHistoryId": 7}')
+    msg = SimpleNamespace(retain=False, payload=b'{"url": "https://mss/x.png", "width": 584, "height": 280, "printHistoryId": 7}')
     mqtt.message_handle(None, tsc_config, msg)
     assert confirmed == [([7], 2, "image_fetch_failed")]
 
@@ -84,3 +84,25 @@ def test_brother_error_flags_turned_off_is_not_a_flag():
 
 def test_anything_else_is_other_error():
     assert worker.failure_note(RuntimeError("Label 1/1 did not confirm printing")) == "other_error"
+
+
+def test_paused_before_send_is_pause():
+    assert worker.failure_note(tsc.PrinterStatusError(0x10, "pre_print")) == "pause"
+
+
+def test_mis_sized_bitmap_is_image_size_mismatch(fake_tsc):
+    with pytest.raises(tsc.BitmapSizeError) as e:
+        tsc.print_batch("127.0.0.1", fake_tsc.port, {"width": 584, "height": 280}, b"\x00" * 10, 1)
+    assert worker.failure_note(e.value) == "image_size_mismatch"
+    assert fake_tsc.raw == []  # rejected before anything was sent
+
+
+def test_retained_print_job_ignored(monkeypatch, tsc_config):
+    from types import SimpleNamespace
+
+    from printer_service import mqtt
+    fetched = []
+    monkeypatch.setattr(mqtt, "fetch_image", lambda url: fetched.append(url))
+    mqtt.message_handle(None, tsc_config, SimpleNamespace(
+        retain=True, payload=b'{"url": "https://mss/x.png", "width": 584, "height": 280}'))
+    assert fetched == []

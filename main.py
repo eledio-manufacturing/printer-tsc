@@ -71,7 +71,10 @@ def start(config: AppConfig, client) -> None:
     client.message_callback_add(sub=commands.cmd_topic(config.mqtt.topic), callback=commands.handle)
     client.user_data_set(userdata=config)
     client.reconnect_delay_set(min_delay=1, max_delay=30)
-    client.connect(host=config.mqtt.hostname, port=config.mqtt.port)
+    # connect_async + retry_first_connection: a broker/network that isn't up yet
+    # (e.g. Pi booting faster than the network after a power cut) is retried with
+    # the reconnect backoff instead of crashing at startup like connect() does.
+    client.connect_async(host=config.mqtt.hostname, port=config.mqtt.port)
 
     status_thread = threading.Thread(
         target=status.poll_health, args=(status.heartbeat_interval(config),), daemon=True,
@@ -117,6 +120,7 @@ if __name__ == "__main__":
             handler = _make_shutdown_handler(client)
             signal.signal(signal.SIGTERM, handler)
             signal.signal(signal.SIGINT, handler)
-            client.loop_forever()
+            client.loop_forever(retry_first_connection=True)
     else:
         logger.error("Configuration was not provided")
+        raise SystemExit(1)  # non-zero so systemd Restart=on-failure / monitoring notices

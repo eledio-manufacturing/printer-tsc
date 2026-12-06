@@ -1,10 +1,16 @@
 import logging
+from pathlib import Path
 from typing import Annotated, Literal, Union
 
 import yaml
-from pydantic import BaseModel, Field
+from brother_ql.models import ModelsManager
+from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger(__name__)
+
+# Resolved from the package location, not the working directory, so the service
+# starts regardless of where it is launched from (systemd WorkingDirectory etc.).
+CONFIG_PATH = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
 
 
 class Auth(BaseModel):
@@ -43,6 +49,16 @@ class BrotherQlPrinterConfig(BaseModel):
     identifier: str
     model: str
 
+    @field_validator('model')
+    @classmethod
+    def _known_model(cls, v: str) -> str:
+        # brother_ql only fails on an unknown model at the first print, with an empty
+        # exception message (BrotherQLUnknownModel()) -- catch it at startup instead.
+        known = list(ModelsManager().identifiers())
+        if v not in known:
+            raise ValueError(f"unknown Brother model {v!r}, expected one of {known}")
+        return v
+
 
 PrinterConfig = Annotated[
     Union[TscPrinterConfig, BrotherQlPrinterConfig],
@@ -60,7 +76,7 @@ class AppConfig(BaseModel):
 
 def get_config() -> AppConfig | None:
     try:
-        with open('config/config.yaml', 'r') as f:
+        with open(CONFIG_PATH, 'r') as f:
             return AppConfig.model_validate(yaml.safe_load(f))
     except Exception as e:
         logger.error("Failed to load config: %s", e)
