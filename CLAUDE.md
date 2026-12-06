@@ -9,7 +9,11 @@ uv sync          # install dependencies
 uv run main.py   # run the service
 ```
 
-No tests, no linter configured.
+```bash
+uv run pytest    # run the test suite (tests/, no printer or broker needed)
+```
+
+No linter configured.
 
 ## Architecture
 

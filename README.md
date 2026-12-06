@@ -9,6 +9,7 @@ See [DOCUMENTATION.md](DOCUMENTATION.md) for a detailed explanation of how the s
 ```bash
 uv sync
 uv run main.py
+uv run pytest    # tests, no printer or broker needed
 ```
 
 ## Configuration

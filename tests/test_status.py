@@ -1,0 +1,177 @@
+"""Spec §5: status snapshot on <topicName>/status."""
+import threading
+import time
+
+import pytest
+
+from printer_service import status
+from printer_service.printers import device_lock
+
+from conftest import TOPIC
+
+SPEC_KEYS = ["topicName", "ts", "serviceOnline", "serviceVersion", "reachable", "lastSeen", "type", "model",
+             "serial", "firmware", "statusCode", "flags", "warnings", "since", "counters", "lastMediaChange",
+             "lastMedia"]
+STATUS_TOPIC = f"{TOPIC}/status"
+
+
+def last_status(client):
+    return client.on(STATUS_TOPIC)[-1]
+
+
+def test_last_will_config(client):
+    topic, payload, qos, retain = client.will
+    assert (topic, qos, retain) == (STATUS_TOPIC, 1, True)
+    assert payload["serviceOnline"] is False
+    assert list(payload) == SPEC_KEYS
+
+
+def test_publish_retained_qos1_with_spec_shape(client, fake_tsc):
+    fake_tsc.ext = b"@C@@"  # ESC!S byte #2: paper low + ribbon low
+    status.refresh()
+    topic, payload, qos, retain = client.published[-1]
+    assert (topic, qos, retain) == (STATUS_TOPIC, 1, True)
+    assert list(payload) == SPEC_KEYS
+    assert payload["topicName"] == TOPIC
+    assert payload["serviceOnline"] is True
+    assert payload["reachable"] is True and payload["lastSeen"]
+    assert payload["type"] == "tsc"
+    assert (payload["model"], payload["serial"], payload["firmware"]) == ("TC300", "SN123", "V1.0 EZ")
+    assert payload["statusCode"] == 0 and payload["flags"] == []
+    assert payload["warnings"] == ["paper_low", "ribbon_low"]
+    assert payload["counters"] == {"labelsTotal": 182340, "mileageM": 5321, "labelsPrinted": 0, "ribbonMm": 0}
+    assert payload["lastMediaChange"] is None and payload["lastMedia"] is None
+
+
+def test_will_follows_last_snapshot(client):
+    status.refresh()
+    assert client.will[1]["model"] == "TC300"
+    assert client.will[1]["serviceOnline"] is False
+
+
+def test_flags_decoded_worst_first(client, fake_tsc):
+    fake_tsc.code = 0x0B | 0x20
+    status.refresh()
+    payload = last_status(client)
+    assert payload["statusCode"] == 0x2B
+    assert payload["flags"] == ["out_of_ribbon", "paper_jam", "head_opened", "printing"]
+
+
+def test_change_bumps_since_and_publishes(client, fake_tsc, monkeypatch):
+    status.refresh()
+    first = last_status(client)
+    monkeypatch.setattr(status, "now_iso", lambda: "2030-01-01T00:00:00Z")
+    status.refresh()
+    assert last_status(client)["since"] == first["since"]  # unchanged status keeps since
+    fake_tsc.code = 0x04
+    n = len(client.published)
+    status.refresh()
+    assert len(client.published) == n + 1
+    assert last_status(client)["since"] == "2030-01-01T00:00:00Z"
+    assert last_status(client)["flags"] == ["out_of_paper"]
+
+
+def test_unreachable(client, fake_tsc):
+    status.refresh()
+    fake_tsc.close()
+    status.refresh()
+    payload = last_status(client)
+    assert payload["reachable"] is False and payload["flags"] == [] and payload["statusCode"] is None
+    assert payload["lastSeen"]  # last successful query kept
+
+
+def test_busy_printer_heartbeat_does_not_probe(client, monkeypatch):
+    probes = []
+    monkeypatch.setattr(status, "_probe", lambda: probes.append(1) or {})
+    with device_lock:
+        status.refresh()
+    assert probes == [] and len(client.on(STATUS_TOPIC)) == 1
+    status.refresh()
+    assert probes == [1]
+
+
+class _Stop(Exception):
+    pass
+
+
+def _run_poll(monkeypatch, interval, calls_needed):
+    calls = []
+
+    def fake_refresh(wait=0):
+        calls.append(time.monotonic())
+        if len(calls) >= calls_needed:
+            raise _Stop
+
+    monkeypatch.setattr(status, "refresh", fake_refresh)
+    errors = []
+
+    def run():
+        try:
+            status.poll_health(interval)
+        except _Stop:
+            pass
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, calls, errors
+
+
+def test_heartbeat_every_interval(monkeypatch):
+    t, calls, errors = _run_poll(monkeypatch, 0.05, 3)
+    t.join(2)
+    assert not t.is_alive() and not errors and len(calls) == 3
+
+
+def test_request_refresh_wakes_poll_without_interval(monkeypatch):
+    t, calls, _ = _run_poll(monkeypatch, None, 1)
+    time.sleep(0.2)
+    assert calls == []  # no periodic heartbeat when disabled
+    status.request_refresh()
+    t.join(2)
+    assert len(calls) == 1
+
+
+def test_heartbeat_interval_per_printer(tsc_config):
+    from conftest import make_config
+    assert status.heartbeat_interval(tsc_config) == 60
+    brother_cfg = make_config({"type": "brother_ql", "identifier": "usb://0x04f9:0x2015", "model": "QL-500"})
+    assert status.heartbeat_interval(brother_cfg) == status.BROTHER_HEARTBEAT
+
+
+def test_brother_snapshot(monkeypatch):
+    from printer_service import runtime
+    from printer_service.printers import brother
+    from conftest import FakeClient, make_config
+
+    cfg = make_config({"type": "brother_ql", "identifier": "usb://0x04f9:0x2015", "model": "QL-500"})
+    runtime.config = cfg
+    client = FakeClient()
+    status.init(client, cfg)
+    monkeypatch.setattr(brother, "query_flags", lambda model, ident: (True, ["out_of_paper"]))
+    status.refresh()
+    payload = client.on(STATUS_TOPIC)[-1]
+    assert payload["type"] == "brother_ql" and payload["model"] == "QL-500"
+    assert payload["reachable"] is True and payload["flags"] == ["out_of_paper"]
+    monkeypatch.setattr(brother, "query_flags", lambda model, ident: (False, []))
+    status.refresh()
+    assert client.on(STATUS_TOPIC)[-1]["reachable"] is False
+
+
+@pytest.mark.parametrize("errors, expected", [
+    ([], (True, [])),
+    (["Printer turned off"], (False, [])),
+    (["Main unit in use (QL-560/650TD/1050)"], (True, ["busy"])),
+])
+def test_brother_query_flags(monkeypatch, errors, expected):
+    from printer_service.printers import brother
+    monkeypatch.setattr(brother.usb.core, "find", lambda **kw: object())
+    monkeypatch.setattr(brother, "query_status", lambda **kw: ({"errors": errors}, b""))
+    assert brother.query_flags("QL-500", "usb://0x04f9:0x2015") == expected
+
+
+def test_brother_query_flags_no_device(monkeypatch):
+    from printer_service.printers import brother
+    monkeypatch.setattr(brother.usb.core, "find", lambda **kw: None)
+    assert brother.query_flags("QL-500", "usb://0x04f9:0x2015") == (False, [])

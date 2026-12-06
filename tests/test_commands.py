@@ -1,0 +1,180 @@
+"""Spec §8: <topicName>/cmd -> <topicName>/result."""
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from printer_service import commands, consumables
+from printer_service.printers import device_lock
+
+from conftest import TOPIC
+
+RESULT_TOPIC = f"{TOPIC}/result"
+
+
+def test_topics():
+    assert commands.cmd_topic(TOPIC) == f"{TOPIC}/cmd"
+    assert commands.result_topic(TOPIC) == RESULT_TOPIC
+
+
+def test_result_payload_shapes():
+    assert commands.result_payload("r1", "received", ts="T") == {"request_id": "r1", "status": "received", "ts": "T"}
+    assert commands.result_payload("r1", "ok", ts="T") == {"request_id": "r1", "status": "ok", "error": None, "ts": "T"}
+    assert commands.result_payload("r1", "error", "boom", ts="T") == \
+        {"request_id": "r1", "status": "error", "error": "boom", "ts": "T"}
+
+
+@pytest.mark.parametrize("cmd", ["restart", "test_print", "refresh_status"])
+def test_parse_ok(cmd):
+    raw = json.dumps({"request_id": "b1f", "cmd": cmd, "target": "printer"}).encode()
+    request_id, parsed_cmd, msg = commands.parse(raw)
+    assert (request_id, parsed_cmd, msg["target"]) == ("b1f", cmd, "printer")
+
+
+@pytest.mark.parametrize("raw, request_id, text", [
+    (b"not json", None, "invalid JSON"),
+    (b"\xff\xfe", None, "invalid JSON"),
+    (b"[1, 2]", None, "JSON object"),
+    (b'{"cmd": "restart"}', None, "missing request_id"),
+    (b'{"request_id": "x", "cmd": "selftest"}', "x", "unknown cmd"),
+    (b'{"request_id": "x"}', "x", "unknown cmd"),
+])
+def test_parse_rejects(raw, request_id, text):
+    with pytest.raises(commands.CommandError) as e:
+        commands.parse(raw)
+    assert e.value.request_id == request_id and text in str(e.value)
+
+
+def send(client, cfg, payload, timeout=25):
+    """Deliver a cmd like paho would; wait for the final (non-received) result."""
+    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    n = len(client.on(RESULT_TOPIC))
+    commands.handle(client, cfg, SimpleNamespace(payload=raw))
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        results = client.on(RESULT_TOPIC)[n:]
+        if results and results[-1]["status"] != "received":
+            return results
+        time.sleep(0.05)
+    return client.on(RESULT_TOPIC)[n:]
+
+
+def test_results_are_qos1_not_retained(client, tsc_config):
+    send(client, tsc_config, {"request_id": "q", "cmd": "refresh_status"})
+    for topic, _p, qos, retain in client.published:
+        if topic == RESULT_TOPIC:
+            assert (qos, retain) == (1, False)
+
+
+def test_refresh_status(client, tsc_config):
+    n_status = len(client.on(f"{TOPIC}/status"))
+    results = send(client, tsc_config, {"request_id": "r-1", "cmd": "refresh_status"})
+    assert [(r["request_id"], r["status"]) for r in results] == [("r-1", "received"), ("r-1", "ok")]
+    assert results[-1]["error"] is None and results[-1]["ts"]
+    assert len(client.on(f"{TOPIC}/status")) == n_status + 1
+
+
+def test_restart_tsc_sends_esc_c_never_esc_r(client, tsc_config, fake_tsc):
+    results = send(client, tsc_config, {"request_id": "r-2", "cmd": "restart"})
+    assert [r["status"] for r in results] == ["received", "ok"]
+    time.sleep(0.2)
+    assert fake_tsc.restarts == 1
+    assert not any(b"\x1b!R" in raw for raw in fake_tsc.raw)
+
+
+def test_restart_waits_for_print_then_errors(client, tsc_config, monkeypatch):
+    monkeypatch.setattr(commands, "PRINTER_WAIT", 0.2)
+    with device_lock:
+        results = send(client, tsc_config, {"request_id": "r-3", "cmd": "restart"})
+    assert results[-1] == {**results[-1], "status": "error", "error": "printer busy printing"}
+
+
+def test_restart_brother_usb_reset(monkeypatch):
+    from printer_service import runtime, status
+    from printer_service.printers import brother
+    from conftest import FakeClient, make_config
+
+    cfg = make_config({"type": "brother_ql", "identifier": "usb://0x04f9:0x2015", "model": "QL-500"})
+    runtime.config = cfg
+    client = FakeClient()
+    status.init(client, cfg)
+    resets = []
+    monkeypatch.setattr(brother, "reset_usb", lambda: resets.append(1) or True)
+    assert [r["status"] for r in send(client, cfg, {"request_id": "b", "cmd": "restart"})] == ["received", "ok"]
+    assert resets == [1]
+    monkeypatch.setattr(brother, "reset_usb", lambda: False)
+    assert send(client, cfg, {"request_id": "b2", "cmd": "restart"})[-1]["status"] == "error"
+
+
+class _Execd(BaseException):
+    """Stands in for os.execv, which never returns."""
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_restart_service_received_only_then_exec(client, tsc_config, monkeypatch):
+    execs = []
+
+    def fake_execv(exe, argv):
+        execs.append((exe, argv))
+        raise _Execd
+
+    monkeypatch.setattr(commands.os, "execv", fake_execv)
+    monkeypatch.setattr(commands.logging, "shutdown", lambda: None)
+    commands.handle(client, tsc_config, SimpleNamespace(
+        payload=b'{"request_id": "s", "cmd": "restart", "target": "service"}'))
+    end = time.monotonic() + 5
+    while not execs and time.monotonic() < end:
+        time.sleep(0.05)
+    assert execs
+    time.sleep(0.2)
+    assert [r["status"] for r in client.on(RESULT_TOPIC)] == ["received"]
+
+
+def test_test_print_goes_through_print_path_without_confirm(client, tsc_config, fake_tsc, print_worker, monkeypatch):
+    from printer_service import worker
+    confirms = []
+    real_confirm = worker.confirm_all
+    monkeypatch.setattr(worker, "confirm_all", lambda ids, status, note=None: (
+        confirms.extend(i for i in ids if i), real_confirm(ids, status, note)))
+    consumables.add_printed(0, (584, 280))  # last job size -> test label size
+    results = send(client, tsc_config, {"request_id": "t-1", "cmd": "test_print"})
+    assert [r["status"] for r in results] == ["received", "ok"]
+    assert len(fake_tsc.prints) == 1 and b"SIZE 50 mm,25 mm" in fake_tsc.prints[0]
+    assert confirms == []  # no printHistory id -> no confirmPrint
+    assert consumables.snapshot_fields()["counters"]["labelsPrinted"] == 1
+
+
+def test_test_print_failure_reports_note(client, tsc_config, fake_tsc, print_worker):
+    fake_tsc.code = 0x04
+    results = send(client, tsc_config, {"request_id": "t-2", "cmd": "test_print"})
+    assert results[-1]["status"] == "error" and results[-1]["error"] == "out_of_paper"
+
+
+def test_unknown_cmd_single_error(client, tsc_config):
+    commands.handle(client, tsc_config, SimpleNamespace(payload=b'{"request_id": "u", "cmd": "bogus"}'))
+    time.sleep(0.1)
+    results = client.on(RESULT_TOPIC)
+    assert len(results) == 1
+    assert results[0]["request_id"] == "u" and results[0]["status"] == "error" and "bogus" in results[0]["error"]
+
+
+def test_invalid_json_error_with_null_request_id(client, tsc_config):
+    commands.handle(client, tsc_config, SimpleNamespace(payload=b"{"))
+    assert client.on(RESULT_TOPIC)[-1]["request_id"] is None
+    assert client.on(RESULT_TOPIC)[-1]["status"] == "error"
+
+
+def test_text_label_has_ink():
+    from printer_service import imaging
+    img = imaging.text_label(106, 106, ["TEST", TOPIC, "2026-12-06 12:00:00"])
+    assert img.size == (106, 106) and img.getextrema()[0] == 0
+
+
+def test_mqtt_subscribes_cmd_separately(tsc_config, client):
+    from printer_service import mqtt
+    subs = []
+    fake = SimpleNamespace(subscribe=lambda topics: subs.append(topics), will_set=client.will_set,
+                           publish=client.publish)
+    mqtt.on_connect(fake, tsc_config, None, SimpleNamespace(value=0), None)
+    assert subs == [[(TOPIC, 0), (f"{TOPIC}/cmd", 1)]]

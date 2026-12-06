@@ -248,4 +248,4 @@ Setting `TEST_MODE=1` (or `true`) in the environment before starting the process
 - **Label size tables are exhaustive hard-coded lists**, not computed from physical dimensions — every new label size/tape needs a code change and deploy in both `printers/tsc.py` (TSC) and `printers/brother.py` (Brother).
 - **TSC gap-sensor calibration is stored on the printer itself**, independent of the `SIZE`/`GAP` sent per job — swapping tape rolls without recalibrating can silently truncate prints past the *old* tape's memorized length. `_tools/calibrate.py` is a one-off script to run after a tape swap: sends `SIZE`/`GAP`/`GAPDETECT` so the printer re-learns real physical length/gap from the sensor.
 - **Failure granularity lives in `note`** — both TSC and Brother failures use MSS `status=2`; the reason is the normalized `note` key (section 7).
-- **No automated tests, no linter** configured for this repo (per `CLAUDE.md`).
+- **Tests**: `uv run pytest` runs `tests/` (pytest, dev dependency). They use a fake TSC TCP server, a fake MQTT client and a temp state file, so no printer or broker is needed. No linter is configured.
