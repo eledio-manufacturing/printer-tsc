@@ -180,10 +180,16 @@ def test_mqtt_subscribes_cmd_separately(tsc_config, client):
     assert subs == [[(TOPIC, 0), (f"{TOPIC}/cmd", 1)]]
 
 
-def test_on_connect_publishes_service_online_and_status(tsc_config, client):
+def test_on_connect_publishes_service_online(tsc_config, client):
     from printer_service import mqtt
     fake = SimpleNamespace(subscribe=lambda topics: None, publish=client.publish)
     mqtt.on_connect(fake, tsc_config, None, SimpleNamespace(value=0), None)
     topics = [(t, q, r) for t, _p, q, r in client.published]
-    assert topics == [(f"{TOPIC}/service", 1, True), (f"{TOPIC}/status", 1, True)]
+    assert topics == [(f"{TOPIC}/service", 1, True)]  # status follows after paho's replay, see test_mqtt.py
     assert client.on(f"{TOPIC}/service")[-1]["serviceOnline"] is True
+
+
+def test_results_dropped_while_disconnected(client, tsc_config):
+    client.connected = False
+    commands.handle(client, tsc_config, SimpleNamespace(payload=b'{"request_id": "d", "cmd": "bogus"}'))
+    assert client.on(RESULT_TOPIC) == []

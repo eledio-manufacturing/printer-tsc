@@ -97,11 +97,15 @@ class FakeTSC:
 
 
 class FakeClient:
-    """Records will_set / publish calls like paho's Client."""
+    """Records will_set / publish calls like paho's Client. `connected` drives is_connected()."""
 
     def __init__(self):
         self.published: list[tuple[str, dict, int, bool]] = []
         self.will = None
+        self.connected = True
+
+    def is_connected(self):
+        return self.connected
 
     def will_set(self, topic, payload, qos=0, retain=False):
         self.will = (topic, json.loads(payload), qos, retain)

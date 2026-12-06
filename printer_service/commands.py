@@ -75,6 +75,10 @@ def parse(raw: bytes) -> tuple[object, str, dict]:
 def _reply(client, request_id, status_: str, error: str | None = None):
     topic = result_topic(runtime.config.mqtt.topic)
     payload = result_payload(request_id, status_, error)
+    if not client.is_connected():
+        # Don't queue it for replay after a reconnect; MSS has timed out by then.
+        logger.warning("Command result dropped, MQTT disconnected: %s", payload)
+        return None
     logger.info("Command result %s: %s", topic, payload)
     return client.publish(topic, json.dumps(payload), qos=1)
 
@@ -128,7 +132,8 @@ def _restart_printer() -> None:
 def _restart_service(received) -> None:
     """Re-exec the service process after `received` is delivered to the broker."""
     try:
-        received.wait_for_publish(timeout=5)
+        if received is not None:
+            received.wait_for_publish(timeout=5)
     except Exception as e:
         logger.warning("`received` reply not confirmed before restart: %s", e)
     logger.warning("Restarting service process on MSS command")

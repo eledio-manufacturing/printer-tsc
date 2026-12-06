@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 # Brother config has no health_poll_interval (spec §9: no new config fields).
 BROTHER_HEARTBEAT = 60.0
 
+# Socket timeout for identity / counter / ESC!S queries. Some keys never get a
+# reply (TC300: SERIAL), and each probe holds device_lock while it waits.
+QUERY_TIMEOUT = 0.5
+
 # How long an explicit refresh (refresh_status command) waits for a print in
 # progress to release the printer before publishing the last known state.
 REFRESH_WAIT = 15.0
@@ -126,9 +130,12 @@ def init(client, cfg: AppConfig) -> None:
 
 
 def publish_service(online: bool):
-    """Publish `<topicName>/service` retained (QoS 1): true on (re)connect, false on graceful shutdown."""
+    """Publish `<topicName>/service` retained (QoS 1): true on (re)connect, false on graceful shutdown.
+
+    Skipped while disconnected (see publish()).
+    """
     with _lock:
-        if _client is None:
+        if _client is None or not _client.is_connected():
             return None
         client, topic, topic_name = _client, _service_topic, _snapshot["topicName"]
     return client.publish(topic, service_payload(topic_name, online, now_iso()), qos=1, retain=True)
@@ -171,9 +178,14 @@ def update(fields: dict) -> None:
 
 
 def publish() -> None:
-    """Publish the snapshot retained (QoS 1) to `<topicName>/status`."""
+    """Publish the snapshot retained (QoS 1) to `<topicName>/status`.
+
+    Skipped while disconnected: paho would queue the QoS 1 message and replay it
+    after the reconnect, overwriting the fresh retained snapshot with an old one.
+    on_connect has a fresh snapshot published instead.
+    """
     with _lock:
-        if _client is None:
+        if _client is None or not _client.is_connected():
             return
         payload = build_payload(_snapshot, ts=now_iso())
         client, topic = _client, _topic
@@ -225,7 +237,7 @@ def _tsc_setting(address: str, port: int, name: str, app: str, sec: str, key: st
     if name in _tsc_unsupported:
         return None
     try:
-        value = tsc.query_setting(address, port, app, sec, key)
+        value = tsc.query_setting(address, port, app, sec, key, timeout=QUERY_TIMEOUT)
     except OSError as e:
         logger.debug("TSC %s query failed: %s", name, e)
         return None
@@ -267,7 +279,7 @@ def _probe_tsc(printer) -> dict:
     warnings: list[str] = []
     if "esc_s" not in _tsc_unsupported:
         try:
-            warnings = tsc.warning_flags(tsc.query_extended_status(address, port)[1])
+            warnings = tsc.warning_flags(tsc.query_extended_status(address, port, timeout=QUERY_TIMEOUT)[1])
         except OSError as e:
             logger.info("TSC printer doesn't answer ESC!S (%s), no paper/ribbon low warnings", e)
             _tsc_unsupported.add("esc_s")
@@ -280,7 +292,7 @@ def _probe_tsc(printer) -> dict:
         counters["labelsTotal"] = labels_total
     if "mileage" not in _tsc_unsupported:
         try:
-            mileage = tsc.query_mileage(address, port)
+            mileage = tsc.query_mileage(address, port, timeout=QUERY_TIMEOUT)
         except OSError:
             mileage = None
         if mileage is None:

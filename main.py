@@ -56,6 +56,29 @@ def _make_shutdown_handler(client, on_stopped=None):
     return handler
 
 
+def start(config: AppConfig, client) -> None:
+    """Wire the MQTT client, connect, then start the status thread.
+
+    Connecting comes before any printer I/O: the status thread's probes (an
+    unanswered GETSETTING$ key waits for a socket timeout) must never delay
+    receiving print jobs.
+    """
+    status.init(client, config)  # sets the Last Will on <topic>/service, must precede connect()
+    client.on_connect = mqtt.on_connect
+    client.on_disconnect = mqtt.on_disconnect
+    client.on_subscribe = mqtt.on_subscribe
+    client.message_callback_add(sub=config.mqtt.topic, callback=mqtt.message_handle)
+    client.message_callback_add(sub=commands.cmd_topic(config.mqtt.topic), callback=commands.handle)
+    client.user_data_set(userdata=config)
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    client.connect(host=config.mqtt.hostname, port=config.mqtt.port)
+
+    status_thread = threading.Thread(
+        target=status.poll_health, args=(status.heartbeat_interval(config),), daemon=True,
+    )
+    status_thread.start()
+
+
 if __name__ == "__main__":
     logger.info("Label printer service starting")
     config = get_config()
@@ -71,20 +94,7 @@ if __name__ == "__main__":
         client = mqtt_client.Client(mqtt_client.CallbackAPIVersion.VERSION2)
         client.tls_set(tls_version=ssl.PROTOCOL_TLS_CLIENT)
         client.username_pw_set(username=config.mqtt.auth.username, password=config.mqtt.auth.password)
-        status.init(client, config)  # sets the Last Will on <topic>/service, must precede connect()
-        client.connect(host=config.mqtt.hostname, port=config.mqtt.port)
-        client.on_connect = mqtt.on_connect
-        client.on_disconnect = mqtt.on_disconnect
-        client.on_subscribe = mqtt.on_subscribe
-        client.message_callback_add(sub=config.mqtt.topic, callback=mqtt.message_handle)
-        client.message_callback_add(sub=commands.cmd_topic(config.mqtt.topic), callback=commands.handle)
-        client.user_data_set(userdata=config)
-        client.reconnect_delay_set(min_delay=1, max_delay=30)
-
-        status_thread = threading.Thread(
-            target=status.poll_health, args=(status.heartbeat_interval(config),), daemon=True,
-        )
-        status_thread.start()
+        start(config, client)
 
         if test_preview.TEST_MODE:
             try:
