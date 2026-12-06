@@ -76,9 +76,9 @@ Names in this spec are MSS identifiers (`BE/schema.graphql`, `BE/src/db/schema.t
 
 | Field | Example | Source |
 |---|---|---|
-| `Printer.id`, `name`, `topicName` | `7`, `TSC-A1`, `printers/tsc-a1` | **MSS** (exists). The service identifies itself by `topicName` (see §9). |
+| `Printer.id`, `name`, `topicName` | `7`, `TSC-03`, `printer/eledio/lab/03` | **MSS** (exists). The service identifies itself by `topicName` (see §9). |
 | `Printer.hall`, `Printer.area` | `Hala A`, `Osazování SMT` | **MSS**, new columns (§10) — printer doesn't know its location, MSS has no location concept today. |
-| `model` | `TSC TC-300` | **Service** (status snapshot). TSC: `OUT GETSETTING$("SYSTEM","INFORMATION","MODEL")`. Brother: `config.printer.model`. |
+| `model` | `TC300` | **Service** (status snapshot). TSC: `OUT GETSETTING$("SYSTEM","INFORMATION","MODEL")`. Brother: `config.printer.model`. |
 | `flags`, `warnings` | `['head_opened']` → `[['success','Online'],['info','Otevřená hlava']]` | **Service** (see §5). MSS maps them to `Tag` severities and derives the primary tag. |
 | offline duration | `Bez odezvy 14 min` | **Service** sends `lastSeen`; MSS computes duration. |
 | labels left on roll | `812/1500` | **Estimated**: MSS holds `Printer.labelsCapacity` (new column), service reports consumption (see §6). |
@@ -109,14 +109,14 @@ MQTT, reusing the existing broker connection (decided). Broker: `mqtts://mqtt.el
 - Topic `<topicName>/status`, **retained**, QoS 1 (`<topicName>` = `mqtt.topic` = `Printer.topicName`).
 - Published on every change and at least every `health_poll_interval` as heartbeat.
 - Service liveness on a separate topic `<topicName>/service`, **retained**, QoS 1, so MSS can tell "service down" apart from "printer unreachable":
-  - on every (re)connect: `{"topicName": "printers/tsc-a1", "serviceOnline": true, "serviceVersion": "1.4.0", "ts": "…"}`;
+  - on every (re)connect: `{"topicName": "printer/eledio/lab/03", "serviceOnline": true, "serviceVersion": "0.1.0", "ts": "…"}`;
   - on graceful shutdown, before a clean disconnect: `{"topicName": "…", "serviceOnline": false, "ts": "…"}`;
   - MQTT Last Will (crash, network loss): `{"topicName": "…", "serviceOnline": false}` (no `ts`).
 - The Last Will is on `/service`, not on `/status`: the broker fixes the will's payload at CONNECT, so a will on `/status` would replace the last heartbeat with a snapshot from connect time and lose its `ts` / `lastSeen`. On `/service` the last real snapshot stays retained on `/status`, and MSS computes "Bez odezvy N min" from `status.ts`. Similar to the O2 SIM worker's `simcard/status` will (`BE/src/services/simCard.service.ts:116-117`).
 
 ### How MSS reads it
 
-The MSS backend runs only as Lambda functions (`BE/serverless.yml:84-115`); it has no long-running process and no MQTT subscriber. MSS reads statuses **on demand**: a new GraphQL resolver connects, subscribes to the printers' status and service topics (`printers/+/status` and `printers/+/service` in the same connection), collects the retained messages with a short timeout, disconnects and merges them with the `printer` rows by `topicName`. Precedent: `assertO2WorkerOnline` (`BE/src/services/simCard.service.ts:116-157`, 5 s timeout). The FE polls this resolver while the view is open; each load pays the retained-read latency.
+The MSS backend runs only as Lambda functions (`BE/serverless.yml:84-115`); it has no long-running process and no MQTT subscriber. MSS reads statuses **on demand**: a new GraphQL resolver connects, subscribes to `<topicName>/status` and `<topicName>/service` of every `Printer` row in one connection (the topics have no common depth, see §9), collects the retained messages with a short timeout, disconnects and merges them with the `printer` rows by `topicName`. Precedent: `assertO2WorkerOnline` (`BE/src/services/simCard.service.ts:116-157`, 5 s timeout). The FE polls this resolver while the view is open; each load pays the retained-read latency.
 
 
 ```mermaid
@@ -137,7 +137,7 @@ sequenceDiagram
     end
     loop while /printer is open (FE polling)
         F->>G: query printers with status
-        G->>B: connect, subscribe printers/+/status and printers/+/service
+        G->>B: connect, subscribe topicName/status and topicName/service of each printer
         B-->>G: retained snapshots
         G->>G: wait ≤ timeout, disconnect, merge by topicName
         G-->>F: Printer rows + status
@@ -150,22 +150,22 @@ sequenceDiagram
 
 ```json
 {
-  "topicName": "printers/tsc-a1",
+  "topicName": "printer/eledio/lab/03",
   "ts": "2026-10-17T14:32:05Z",
-  "serviceVersion": "1.4.0",
+  "serviceVersion": "0.1.0",
   "reachable": true,
   "lastSeen": "2026-10-17T14:32:05Z",
   "type": "tsc",
   "model": "TC300",
-  "serial": "…",
-  "firmware": "…",
+  "serial": null,
+  "firmware": "2.13",
   "statusCode": 1,
   "flags": ["head_opened"],
   "warnings": ["ribbon_low"],
   "since": "2026-10-17T14:30:11Z",
   "counters": {
     "labelsTotal": 182340,
-    "mileageM": 5321,
+    "mileageM": 60,
     "labelsPrinted": 24688,
     "ribbonMm": 1986000
   },
@@ -184,13 +184,13 @@ sequenceDiagram
 | `ts` | time of this snapshot (heartbeat). When `/service` says `serviceOnline: false`, the offline duration counts from here |
 | `serviceVersion` | service version (also in `/service`) |
 | `reachable` / `lastSeen` | last successful status query |
-| `model`, `serial`, `firmware` | TSC `OUT GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried at startup; Brother from config |
+| `model`, `serial`, `firmware` | TSC `OUT "";GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried at startup. A key the printer doesn't answer is `null` and not asked again until restart (TC300 fw 2.13 on `tsc_03`: no serial). Brother: `model` from config, `serial` / `firmware` / `statusCode` `null` |
 | `statusCode` | raw `ESC!?` byte (TSC) |
 | `flags` | decoded error/state bits; Brother: normalized keys, see Brother mapping below |
 | `warnings` | TSC `ESC!S` status byte #2: paper low (`A`), ribbon low (`B`) — firmware A2.08 EZD+ only |
 | `since` | time the current status first appeared |
-| `counters.labelsTotal` | TSC `OUT GETSETTING$("RECORD","LABEL COUNTER")` (lifetime) |
-| `counters.mileageM` | TSC `~!@` / `OUT GETSETTING$("RECORD","MILAGE")` (lifetime) |
+| `counters.labelsTotal` | TSC `OUT "";GETSETTING$("SYSTEM","RECORD","LABEL COUNTER")` (lifetime) |
+| `counters.mileageM` | TSC `~!@` (lifetime, integer part). Unit not stated in the TSPL manual; `tsc_03` reports 60 at 1552 labels, consistent with metres — confirm on a known roll |
 | `counters.labelsPrinted`, `counters.ribbonMm` | service-side monotonic counters, see §6 |
 | `lastMediaChange` | last suspected roll change: time, cause, and service counters at that moment, see §6 |
 | `lastMedia` | TSPL `SIZE`/`GAP` of the last printed job |
@@ -382,7 +382,17 @@ Subtopics don't collide with print jobs: the service subscribes to `<topicName>`
 Requirements on `topicName` (MSS enforces none today: `text NOT NULL`, no unique, FE validates only `min(2)`):
 
 - **Unique** — otherwise status → printer mapping is ambiguous and two services would consume the same jobs.
-- Under a common prefix, e.g. `printers/tsc-a1`, so MSS can read all statuses with one `printers/+/status` and one `printers/+/service` subscription. With flat topics (e.g. `print`) MSS has to subscribe per printer.
+- Deployed topics (from `label-printer-ansible` host configs, 2026-12-06) follow `printer/eledio/<location path>/<nn>`:
+
+  | Host | `topicName` |
+  |---|---|
+  | `brother_01` | `printer/eledio/manufacturing/packing/01` |
+  | `brother_02` | `printer/eledio/manufacturing/packing/02` |
+  | `tsc_01` | `printer/eledio/manufacturing/assembly/01` |
+  | `tsc_02` | `printer/eledio/manufacturing/assembly/02` |
+  | `tsc_03` | `printer/eledio/lab/03` |
+
+  They are unique, but their depth differs (`lab/03` vs `manufacturing/packing/01`), so no single-level wildcard (`+`) covers them. MSS subscribes per printer to the `topicName`s from its `printer` table (exact, one connection). `printer/eledio/#` would also match print jobs and `cmd` / `result`, so it needs filtering and is not recommended.
 
 When MSS deletes a printer (`printHistory` cascades), it publishes empty retained messages to `<topicName>/status` and `<topicName>/service` to clear them from the broker.
 
@@ -414,4 +424,4 @@ Not part of this service, listed so the data in §3–§8 can be used.
 2. Should a test print appear in print history (would need MSS to create the row, i.e. trigger it through `printLabel` instead of `cmd`)?
 3. Which privilege gates Restart / Tisk.
 4. Label description / serial number: new `printHistory` columns vs. parsing `labelUrl`.
-5. Unverified: broker ACL for the MSS MQTT user (subscribe `+/status`, `+/service`, `+/result`, publish `+/cmd`) and current production `topicName` values (prefix, uniqueness).
+5. Unverified: broker ACL for the MSS MQTT user (subscribe `<topicName>/status`, `/service`, `/result`, publish `<topicName>/cmd`), and that the `topicName` values in the MSS DB equal the deployed ones in §9. Verified on `tsc_03` (2026-12-06): the printer's MQTT user may publish `/status`, `/service`, `/result` and receive `/cmd`.
