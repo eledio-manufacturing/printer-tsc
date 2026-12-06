@@ -21,7 +21,7 @@ printer:
   type: tsc
   address: 192.168.1.1
   port: 9100
-  health_poll_interval: 60  # seconds between background status polls; default 60, set 0 to disable
+  health_poll_interval: 60  # seconds between status probes / <topic>/status heartbeats; default 60, set 0 to disable
 ```
 
 ### Brother QL Printer
@@ -42,6 +42,15 @@ logging:
   max_bytes: 1048576   # rotate at 1MB
   backup_count: 5      # keep 5 rotated files
 ```
+
+## MQTT topics
+
+All derived from `mqtt.topic` (spec `doc/MSS_PRINTER_VIEW_DATA.md`):
+
+| Topic | Direction | Content |
+|---|---|---|
+| `<topic>` | in | print jobs `{url, width, height, printHistoryId}` |
+| `<topic>/status` | out, retained, QoS 1 | printer status snapshot (heartbeat every `health_poll_interval`, Brother 60 s) + Last Will `serviceOnline: false` |
 
 ## Change of printer name
 * in the `config.yaml` (usually in the `/srv/printer/config/config.yaml`) edit mqtt topic

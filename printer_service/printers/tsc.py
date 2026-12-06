@@ -211,27 +211,84 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
         logger.warning("TSC status poll timed out while still printing (label_count=%d)", label_count)
 
 
-def poll_health(address: str, port: int, interval: float = 60.0) -> None:
-    """Background loop logging printer status changes, independent of print jobs.
+# ESC!S status byte #2 (warning) bits, firmware A2.08 EZD+ only.
+WARNING_BITS = {
+    0x01: "paper_low",
+    0x02: "ribbon_low",
+}
 
-    TODO: log-only means status changes are only visible to someone tailing the
-    log file — no live sink. Wire up a real notification path once one exists
-    (e.g. MQTT publish to a status topic on the already-open broker connection,
-    or POST to an MSS endpoint if one gets added).
+
+def warning_flags(byte2: int) -> list[str]:
+    return [name for bit, name in WARNING_BITS.items() if byte2 & bit]
+
+
+def _read_line(s: socket.socket, terminators: bytes = b"\r\n", limit: int = 256) -> bytes:
+    """Read until a terminator byte, EOF, timeout or `limit` bytes; return what arrived."""
+    buf = b""
+    try:
+        while len(buf) < limit:
+            chunk = s.recv(1)
+            if not chunk or chunk in terminators:
+                break
+            buf += chunk
+    except socket.timeout:
+        pass
+    return buf
+
+
+def _query(address: str, port: int, cmd: bytes, timeout: float, reader) -> bytes:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((address, port))
+        s.sendall(cmd)
+        return reader(s)
+    finally:
+        s.close()
+
+
+def query_extended_status(address: str, port: int, timeout: float = 2.0) -> bytes:
+    """ESC!S: returns the 4 status bytes (message, warning, error, error).
+
+    Reply is <STX>[4 bytes]<ETX><CR><LF>. Raises OSError when the firmware doesn't
+    answer (ESC!S needs V6.29 EZ+).
     """
-    last = None
-    while True:
+    def reader(s):
+        data = b""
         try:
-            code = query_status(address, port)
-            if code != last:
-                level = logger.warning if code & STATUS_ERROR_MASK else logger.info
-                level("TSC printer status: %s", describe_status(code))
-                last = code
-        except OSError as e:
-            if last != "unreachable":
-                logger.warning("TSC printer unreachable: %s", e)
-                last = "unreachable"
-        time.sleep(interval)
+            while len(data) < 8:
+                chunk = s.recv(8 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass
+        return data
+
+    data = _query(address, port, b"\x1b!S", timeout, reader)
+    start = data.find(b"\x02")
+    if start < 0 or len(data) < start + 6 or data[start + 5] != 0x03:
+        raise OSError(f"invalid ESC!S reply {data!r}")
+    return data[start + 1:start + 5]
+
+
+def query_setting(address: str, port: int, app: str, sec: str, key: str, timeout: float = 2.0) -> str | None:
+    """OUT GETSETTING$(app, sec, key): GETSETTING$ only returns data when wrapped in OUT.
+
+    Returns None when the printer sends nothing back (unsupported key / old firmware).
+    """
+    cmd = f'OUT "";GETSETTING$("{app}","{sec}","{key}")\r\n'.encode()
+    value = _query(address, port, cmd, timeout, _read_line).decode(errors="replace").strip()
+    return value or None
+
+
+def query_mileage(address: str, port: int, timeout: float = 2.0) -> int | None:
+    """~!@: integer part of the printer's lifetime mileage, terminated by 0x0D."""
+    value = _query(address, port, b"~!@", timeout, _read_line).decode(errors="replace").strip()
+    try:
+        return int(float(value))
+    except ValueError:
+        return None
 
 
 def print_batch(address: str, port: int, msg_rx: dict, tsc_bitmap: bytes, count: int, on_printed=None) -> None:

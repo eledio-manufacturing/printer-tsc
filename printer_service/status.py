@@ -1,0 +1,274 @@
+"""Printer status snapshot, published retained to `<topicName>/status` (MSS printer view spec §5).
+
+One snapshot per service instance (= one printer). The status thread
+(`poll_health`) probes the printer every heartbeat interval, or right away when
+`request_refresh()` is called (after a print, on a command), and publishes the
+snapshot after every probe. The MQTT Last Will on the same topic carries the
+snapshot with `serviceOnline: false`, so MSS can tell "service down" from
+"printer unreachable". The broker stores the will at CONNECT, so its content
+(including `ts`) is the snapshot as of the last (re)connect: main.py probes
+once before connecting so it at least carries the printer identity and state.
+"""
+import json
+import logging
+import threading
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+
+from printer_service import runtime
+from printer_service.config import AppConfig, BrotherQlPrinterConfig
+from printer_service.printers import brother, device_lock, tsc
+
+logger = logging.getLogger(__name__)
+
+# Brother config has no health_poll_interval (spec §9: no new config fields).
+BROTHER_HEARTBEAT = 60.0
+
+# How long an explicit refresh (refresh_status command) waits for a print in
+# progress to release the printer before publishing the last known state.
+REFRESH_WAIT = 15.0
+
+
+def _read_version() -> str | None:
+    try:
+        with open(Path(__file__).resolve().parents[1] / "pyproject.toml", "rb") as f:
+            return tomllib.load(f)["project"]["version"]
+    except Exception:
+        return None
+
+
+SERVICE_VERSION = _read_version()
+
+_lock = threading.Lock()  # guards _snapshot / _client / _topic
+_refresh = threading.Event()
+_client = None
+_topic: str | None = None
+_snapshot: dict = {}
+
+# TSC capability memory: queries that never answered aren't retried on every
+# probe (each costs a socket timeout while holding device_lock).
+_tsc_unsupported: set[str] = set()
+_tsc_info_done = False
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def status_topic(topic_name: str) -> str:
+    return f"{topic_name}/status"
+
+
+def initial_snapshot(cfg: AppConfig) -> dict:
+    is_brother = isinstance(cfg.printer, BrotherQlPrinterConfig)
+    return {
+        "topicName": cfg.mqtt.topic,
+        "serviceVersion": SERVICE_VERSION,
+        "reachable": False,
+        "lastSeen": None,
+        "type": cfg.printer.type,
+        "model": cfg.printer.model if is_brother else None,
+        "serial": None,
+        "firmware": None,
+        "statusCode": None,
+        "flags": [],
+        "warnings": [],
+        "since": now_iso(),
+        "counters": {"labelsTotal": None, "mileageM": None},
+        "lastMediaChange": None,
+        "lastMedia": None,
+    }
+
+
+def build_payload(snapshot: dict, online: bool, ts: str) -> bytes:
+    """§5 payload, keys in spec order."""
+    payload = {
+        "topicName": snapshot["topicName"],
+        "ts": ts,
+        "serviceOnline": online,
+        **{k: v for k, v in snapshot.items() if k != "topicName"},
+    }
+    return json.dumps(payload).encode()
+
+
+def init(client, cfg: AppConfig) -> None:
+    """Bind the MQTT client and set the Last Will. Call before client.connect()."""
+    global _client, _topic, _snapshot
+    with _lock:
+        _client = client
+        _topic = status_topic(cfg.mqtt.topic)
+        _snapshot = initial_snapshot(cfg)
+        will = build_payload(_snapshot, online=False, ts=now_iso())
+    client.will_set(_topic, will, qos=1, retain=True)
+
+
+def snapshot() -> dict:
+    with _lock:
+        return json.loads(json.dumps(_snapshot))
+
+
+def update(fields: dict) -> None:
+    """Merge probe results into the snapshot; bump `since` when the status changes."""
+    with _lock:
+        before = (_snapshot.get("reachable"), _snapshot.get("flags"), _snapshot.get("warnings"))
+        for key, value in fields.items():
+            if key == "counters":
+                _snapshot["counters"] = {**_snapshot["counters"], **value}
+            else:
+                _snapshot[key] = value
+        after = (_snapshot.get("reachable"), _snapshot.get("flags"), _snapshot.get("warnings"))
+        if after != before:
+            _snapshot["since"] = now_iso()
+    if after != before:
+        reachable, flags, warnings = after
+        if not reachable:
+            logger.warning("Printer unreachable")
+        else:
+            level = logger.warning if flags and flags != ["printing"] else logger.info
+            level("Printer status: flags=%s warnings=%s", flags or ["normal"], warnings)
+
+
+def publish() -> None:
+    """Publish the snapshot retained (QoS 1) and refresh the Last Will with it."""
+    with _lock:
+        if _client is None:
+            return
+        ts = now_iso()
+        payload = build_payload(_snapshot, online=True, ts=ts)
+        will = build_payload(_snapshot, online=False, ts=ts)
+        client, topic = _client, _topic
+    # will_set takes effect on the next (re)connect; paho reuses it on reconnect.
+    client.will_set(topic, will, qos=1, retain=True)
+    client.publish(topic, payload, qos=1, retain=True)
+
+
+def request_refresh() -> None:
+    """Ask the status thread to probe + publish now instead of at the next heartbeat."""
+    _refresh.set()
+
+
+def refresh(wait: float = 0) -> None:
+    """Probe the printer and publish.
+
+    Never interrupts a print: waits up to `wait` seconds for device_lock, and if
+    the printer stays busy publishes the last known state instead.
+    """
+    acquired = device_lock.acquire(timeout=wait) if wait > 0 else device_lock.acquire(blocking=False)
+    if acquired:
+        try:
+            fields = _probe()
+        except Exception as e:
+            logger.error("Status probe failed: %s", e)
+            fields = {}
+        finally:
+            device_lock.release()
+        update(fields)
+    publish()
+
+
+def _probe() -> dict:
+    printer = runtime.config.printer
+    if isinstance(printer, BrotherQlPrinterConfig):
+        return _probe_brother(printer)
+    return _probe_tsc(printer)
+
+
+def _probe_brother(printer) -> dict:
+    result = brother.query_flags(printer.model, printer.identifier)
+    if result is None:
+        return {}
+    reachable, flags = result
+    if not reachable:
+        return {"reachable": False, "flags": []}
+    return {"reachable": True, "lastSeen": now_iso(), "flags": flags}
+
+
+def _tsc_setting(address: str, port: int, name: str, app: str, sec: str, key: str) -> str | None:
+    if name in _tsc_unsupported:
+        return None
+    try:
+        value = tsc.query_setting(address, port, app, sec, key)
+    except OSError as e:
+        logger.debug("TSC %s query failed: %s", name, e)
+        return None
+    if value is None:
+        logger.info("TSC printer doesn't answer %s query, not asking again", name)
+        _tsc_unsupported.add(name)
+    return value
+
+
+def _to_int(value: str | None) -> int | None:
+    try:
+        return int(float(value)) if value is not None else None
+    except ValueError:
+        return None
+
+
+def _probe_tsc(printer) -> dict:
+    global _tsc_info_done
+    address, port = printer.address, printer.port
+    try:
+        code = tsc.query_status(address, port)
+    except OSError as e:
+        logger.debug("TSC status query failed: %s", e)
+        return {"reachable": False, "statusCode": None, "flags": [], "warnings": []}
+
+    fields: dict = {
+        "reachable": True,
+        "lastSeen": now_iso(),
+        "statusCode": code,
+        "flags": tsc.status_flags(code),
+    }
+
+    if not _tsc_info_done:  # once per process, first time the printer answers
+        fields["model"] = _tsc_setting(address, port, "model", "SYSTEM", "INFORMATION", "MODEL")
+        fields["serial"] = _tsc_setting(address, port, "serial", "SYSTEM", "INFORMATION", "SERIAL")
+        fields["firmware"] = _tsc_setting(address, port, "firmware", "SYSTEM", "INFORMATION", "VERSION")
+        _tsc_info_done = True
+
+    warnings: list[str] = []
+    if "esc_s" not in _tsc_unsupported:
+        try:
+            warnings = tsc.warning_flags(tsc.query_extended_status(address, port)[1])
+        except OSError as e:
+            logger.info("TSC printer doesn't answer ESC!S (%s), no paper/ribbon low warnings", e)
+            _tsc_unsupported.add("esc_s")
+    fields["warnings"] = warnings
+
+    # Lifetime counters; a failed read keeps the last known value.
+    counters = {}
+    labels_total = _to_int(_tsc_setting(address, port, "labelsTotal", "SYSTEM", "RECORD", "LABEL COUNTER"))
+    if labels_total is not None:
+        counters["labelsTotal"] = labels_total
+    if "mileage" not in _tsc_unsupported:
+        try:
+            mileage = tsc.query_mileage(address, port)
+        except OSError:
+            mileage = None
+        if mileage is None:
+            logger.info("TSC printer doesn't answer ~!@ mileage query, not asking again")
+            _tsc_unsupported.add("mileage")
+        else:
+            counters["mileageM"] = mileage
+    fields["counters"] = counters
+    return fields
+
+
+def poll_health(interval: float | None) -> None:
+    """Status thread: probe + publish every `interval` s and on request.
+
+    The startup probe runs in main.py before connect (for the Last Will).
+    `interval` None/0 disables the periodic heartbeat; the snapshot is then still
+    published at startup, on (re)connect and after prints / commands.
+    """
+    while True:
+        _refresh.wait(interval or None)
+        _refresh.clear()
+        refresh()
+
+
+def heartbeat_interval(cfg: AppConfig) -> float | None:
+    if isinstance(cfg.printer, BrotherQlPrinterConfig):
+        return BROTHER_HEARTBEAT
+    return cfg.printer.health_poll_interval

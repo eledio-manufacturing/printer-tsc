@@ -8,9 +8,8 @@ from pathlib import Path
 
 import paho.mqtt.client as mqtt_client
 
-from printer_service import mqtt, runtime, test_preview, worker
-from printer_service.config import AppConfig, TscPrinterConfig, get_config
-from printer_service.printers import tsc as tsc_printer
+from printer_service import mqtt, runtime, status, test_preview, worker
+from printer_service.config import AppConfig, get_config
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s %(message)s'
 LOG_DATEFMT = '%Y-%m-%d %H:%M:%S'
@@ -50,17 +49,11 @@ if __name__ == "__main__":
         worker_thread = threading.Thread(target=worker.print_worker, daemon=True)
         worker_thread.start()
 
-        if isinstance(config.printer, TscPrinterConfig) and config.printer.health_poll_interval:
-            health_thread = threading.Thread(
-                target=tsc_printer.poll_health,
-                args=(config.printer.address, config.printer.port, config.printer.health_poll_interval),
-                daemon=True,
-            )
-            health_thread.start()
-
         client = mqtt_client.Client(mqtt_client.CallbackAPIVersion.VERSION2)
         client.tls_set(tls_version=ssl.PROTOCOL_TLS_CLIENT)
         client.username_pw_set(username=config.mqtt.auth.username, password=config.mqtt.auth.password)
+        status.init(client, config)  # sets the Last Will, must precede connect()
+        status.refresh()  # first probe, so the will sent with CONNECT carries the printer's identity/state
         client.connect(host=config.mqtt.hostname, port=config.mqtt.port)
         client.on_connect = mqtt.on_connect
         client.on_disconnect = mqtt.on_disconnect
@@ -68,6 +61,11 @@ if __name__ == "__main__":
         client.message_callback_add(sub=config.mqtt.topic, callback=mqtt.message_handle)
         client.user_data_set(userdata=config)
         client.reconnect_delay_set(min_delay=1, max_delay=30)
+
+        status_thread = threading.Thread(
+            target=status.poll_health, args=(status.heartbeat_interval(config),), daemon=True,
+        )
+        status_thread.start()
 
         if test_preview.TEST_MODE:
             try:

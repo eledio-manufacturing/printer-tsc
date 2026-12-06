@@ -5,9 +5,9 @@ from urllib.parse import quote_plus
 
 import requests
 
-from printer_service import imaging, runtime, test_preview
+from printer_service import imaging, runtime, status, test_preview
 from printer_service.config import BrotherQlPrinterConfig
-from printer_service.printers import UnsupportedSizeError, brother, tsc
+from printer_service.printers import UnsupportedSizeError, brother, device_lock, tsc
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,8 @@ def _print_batch(batch: list) -> None:
             confirmed = i + 1
 
         try:
-            brother.print_labels(label_img, count, cfg.printer.model, cfg.printer.identifier, on_printed=_on_printed)
+            with device_lock:
+                brother.print_labels(label_img, count, cfg.printer.model, cfg.printer.identifier, on_printed=_on_printed)
             logger.info("Batch complete: %d/%d labels printed (url=%s)", confirmed, count, job['url'])
         except Exception as e:
             logger.error(
@@ -102,7 +103,8 @@ def _print_batch(batch: list) -> None:
             confirmed = i + 1
 
         try:
-            tsc.print_batch(cfg.printer.address, cfg.printer.port, job['msg_rx'], tsc_bitmap, count, on_printed=_on_printed)
+            with device_lock:
+                tsc.print_batch(cfg.printer.address, cfg.printer.port, job['msg_rx'], tsc_bitmap, count, on_printed=_on_printed)
             logger.info("Batch complete: %d/%d labels printed (url=%s)", confirmed, count, job['url'])
         except Exception as e:
             logger.error(
@@ -139,7 +141,8 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
         bitmaps = [imaging.to_bitmap_bytes(img) for img in images] if margin_px \
             else [j['image_data'][1] for j in jobs]
 
-        tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
+        with device_lock:
+            tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
         logger.info("Multi-column print OK: %d labels, print_ids=%s", len(print_ids), print_ids)
         confirm_all(print_ids, status=1)
     except Exception as e:
@@ -197,5 +200,8 @@ def print_worker() -> None:
                     groups.setdefault(next_key, []).append(next_job)
                 for batch in groups.values():
                     _print_batch(batch)
+            # Printer state (flags, lifetime counters) likely changed -- probe and
+            # publish the status snapshot now instead of at the next heartbeat.
+            status.request_refresh()
         except Exception as e:
             logger.error("Print worker unhandled error: %s", e)

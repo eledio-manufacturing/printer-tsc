@@ -80,8 +80,8 @@ On startup:
 2. Stores that config in `printer_service/runtime.py`'s module-level `config` variable — a process-wide singleton read by every other module (avoids threading config through every function call).
 3. Optionally configures rotating file logging (`_configure_file_logging`), in addition to the console logging that's always on.
 4. Starts the background **print worker** thread (`worker.print_worker`) — this is the thread that actually talks to the printer.
-5. If using a TSC printer with `health_poll_interval` set, starts a second background thread (`tsc.poll_health`) that periodically queries printer status independent of any print job, and logs status changes (paper out, jam, head open, etc.).
-6. Connects to the MQTT broker over TLS, wires up callbacks, and subscribes to the configured topic.
+5. Creates the MQTT client, sets its Last Will on `<topic>/status` (`status.init`), probes the printer once (`status.refresh`, so the will carries real data), connects over TLS, wires up callbacks; `on_connect` subscribes to the configured topic and publishes the status snapshot.
+6. Starts the **status thread** (`status.poll_health`): probes the printer every heartbeat interval (TSC `health_poll_interval`, Brother fixed 60 s) and publishes the retained status snapshot (see "Status snapshot" below).
 7. If `TEST_MODE=1` env var is set, opens a Tk preview window instead of driving a real printer (see Test mode below). Otherwise runs `client.loop_forever()` — the process's main loop is just the MQTT client loop; everything else happens in background threads and MQTT callback invocations.
 
 Auto-reconnect to the MQTT broker is handled by `paho-mqtt`'s `reconnect_delay_set(1, 30)`.
@@ -96,7 +96,7 @@ Top-level sections:
 - **`erp`**: hostname + auth for the ERP system — used when image `url` is relative.
 - **`mss`**: hostname + auth for MSS — used when image `url` is an absolute `https://` URL, and always used for the `POST /api/confirmPrint` callback.
 - **`printer`**: a discriminated union on `type`:
-  - `type: tsc` — `address`, `port` (raw TCP/TSPL), `health_poll_interval` (seconds; `None`/`0` disables the background health-poll thread).
+  - `type: tsc` — `address`, `port` (raw TCP/TSPL), `health_poll_interval` (seconds between status probes / snapshot heartbeats; `None`/`0` disables the periodic probe — the snapshot is then only published at startup, on connect, after prints and on commands).
   - `type: brother_ql` — `identifier` (a `usb://VID:PID` or `tcp://host:port` string understood by `brother_ql_next`), `model` (e.g. `QL-500`).
 - **`logging`** (optional): `path` (file or directory — a directory gets `printer-tsc.log` appended), `level`, `max_bytes`/`backup_count` for log rotation. Omit for console-only logging.
 
@@ -166,7 +166,7 @@ Status byte bit meaning (`STATUS_BITS`): `head_opened`, `paper_jam`, `out_of_pap
 
 **`PrinterStatusError`** carries the raw status byte and which phase (`pre_print`/`post_print`) it was detected in. `worker.failure_note` decodes it with `tsc.status_flags` into the comma-joined flag keys sent as the confirmPrint `note` (worst first, `tsc.FLAG_ORDER`). The MSS status stays `2`.
 
-**Background health poll (`poll_health`)**: independent of any print job, queries status every `health_poll_interval` seconds and logs on *change* only (not every poll), distinguishing "unreachable" (socket-level failure) from a reported status code. Currently log-only — no live notification sink exists yet (flagged as a TODO in the code: candidates are an MQTT publish on the existing broker connection, or a new MSS endpoint).
+**Status queries for the snapshot** (used by `status.py`, see "Status snapshot"): `query_status` (`ESC!?`), `query_extended_status` (`ESC!S`, 4 status bytes; byte #2 gives `paper_low` / `ribbon_low`, firmware A2.08 EZD+ only), `query_setting` (`OUT "";GETSETTING$(app,sec,key)` — model, serial, firmware, `LABEL COUNTER`), `query_mileage` (`~!@`).
 
 **Multi-column printing (`print_multi_column`)**: builds one `BITMAP` TSPL command per column, each at x-offset `tspl_x + i * pitch` (`pitch = label_w + gap_px`), concatenated into a single `SIZE`/`GAP`/`CLS`/multiple-`BITMAP`/`PRINT 1,1` command sent as one job — so the whole strip is one physical print, verified once via `send_and_verify` with `label_count = number of columns` (affects the timeout deadline, not the pass/fail logic).
 
@@ -195,6 +195,16 @@ Every successful or failed label eventually triggers `POST {mss.hostname}/api/co
 | `other_error` | any other exception |
 
 Jobs sourced from ERP (relative `url`, no `printHistoryId`) never get a confirm call — there's no MSS print-history row for them to update.
+
+## Status snapshot (`printer_service/status.py`)
+
+Implements spec `doc/MSS_PRINTER_VIEW_DATA.md` §5. MSS reads the printer state from a **retained** MQTT message on `<mqtt.topic>/status` (QoS 1), published on the existing broker connection:
+
+- **When**: after every probe — at startup, every heartbeat (`health_poll_interval` for TSC, 60 s for Brother), right after each print batch (`status.request_refresh()` from the worker) and on reconnect (`on_connect`, overwriting a Last Will the broker may have published).
+- **Last Will**: same topic, retained, the snapshot with `serviceOnline: false`. The broker stores the will at CONNECT, so it carries the snapshot as of the last (re)connect — `main.py` probes once before connecting, and every publish refreshes the client-side will for the next reconnect. Its `ts` is therefore the connect time, not the time the service died.
+- **Probe**: TSC — `ESC!?` status byte → `statusCode` / `flags` (worst first, includes `pause` / `printing`), `ESC!S` → `warnings`, `LABEL COUNTER` / `~!@` → `counters.labelsTotal` / `mileageM`; model / serial / firmware via `GETSETTING$` once, the first time the printer answers. A query the printer never answers (old firmware) is not retried. Brother — `brother.query_flags` over USB (reset + one retry on the flaky query), `errors[]` mapped to flag keys; "Printer turned off" or no device → `reachable: false`. Model comes from config.
+- **No interference with printing**: all printer I/O (worker prints, probes, commands) is serialized by `printers.device_lock`. The heartbeat probe never waits for the lock: if a print is in progress it republishes the last known state.
+- `since` changes whenever `reachable` / `flags` / `warnings` change; status changes are logged.
 
 ## Test mode
 

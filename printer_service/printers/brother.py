@@ -117,6 +117,39 @@ def check_status(model: str, identifier: str) -> None:
     logger.debug("Pre-print status OK: phase=%s media=%s", result.get('phase_type'), result.get('media_type'))
 
 
+def query_flags(model: str, identifier: str) -> tuple[bool, list[str]] | None:
+    """Background status query for the status snapshot: (reachable, flag keys).
+
+    Returns None when the identifier can't report status (network backend). The
+    USB status query is flaky (see check_status), so a failed query resets the
+    device -- same as print_labels does before every job -- and retries once
+    before reporting the printer unreachable. Caller must hold device_lock.
+    """
+    if not identifier.startswith('usb://'):
+        return None
+    try:
+        if usb.core.find(idVendor=0x04f9) is None:
+            return False, []
+        for attempt in range(2):
+            try:
+                result, _raw = query_status(printer_model=model, printer_identifier=identifier)
+                break
+            except BrotherQLError as e:
+                if attempt:
+                    logger.debug("Brother status query failed after reset: %s", e)
+                    return False, []
+                dev = usb.core.find(idVendor=0x04f9)
+                if dev is None:
+                    return False, []
+                dev.reset()
+                time.sleep(1)
+    except Exception as e:  # USBError, no libusb backend, device vanished mid-query
+        logger.debug("Brother status query failed: %s", e)
+        return False, []
+    flags, turned_off = error_flags(result['errors'])
+    return not turned_off, flags
+
+
 def print_labels(label_img: Image.Image, count: int, model: str, identifier: str, on_printed=None) -> None:
     upscale_target = DPI_600_UPSCALE.get(label_img.size)
     if upscale_target:
