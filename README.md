@@ -51,7 +51,8 @@ All derived from `mqtt.topic` (spec `doc/MSS_PRINTER_VIEW_DATA.md`):
 | Topic | Direction | Content |
 |---|---|---|
 | `<topic>` | in | print jobs `{url, width, height, printHistoryId}` |
-| `<topic>/status` | out, retained, QoS 1 | printer status snapshot (heartbeat every `health_poll_interval`, Brother 60 s) + Last Will `serviceOnline: false` |
+| `<topic>/status` | out, retained, QoS 1 | printer status snapshot (heartbeat every `health_poll_interval`, Brother 60 s) |
+| `<topic>/service` | out, retained, QoS 1 | `serviceOnline: true` on connect, `false` on shutdown and as Last Will |
 | `<topic>/cmd` | in, QoS 1 | MSS commands `{request_id, cmd: restart\|test_print\|refresh_status, target?}` |
 | `<topic>/result` | out, QoS 1 | command replies `{request_id, status: received\|ok\|error, error, ts}` |
 

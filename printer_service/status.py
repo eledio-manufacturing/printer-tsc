@@ -3,11 +3,14 @@
 One snapshot per service instance (= one printer). The status thread
 (`poll_health`) probes the printer every heartbeat interval, or right away when
 `request_refresh()` is called (after a print, on a command), and publishes the
-snapshot after every probe. The MQTT Last Will on the same topic carries the
-snapshot with `serviceOnline: false`, so MSS can tell "service down" from
-"printer unreachable". The broker stores the will at CONNECT, so its content
-(including `ts`) is the snapshot as of the last (re)connect: main.py probes
-once before connecting so it at least carries the printer identity and state.
+snapshot after every probe.
+
+Service liveness has its own retained topic `<topicName>/service`, so MSS can
+tell "service down" from "printer unreachable": `serviceOnline: true` on every
+(re)connect, `false` on graceful shutdown, and the same `false` payload as the
+MQTT Last Will. The broker fixes the will at CONNECT; keeping it off `/status`
+means the last real snapshot (its `ts` / `lastSeen`) survives a crash and MSS
+computes the offline duration from `status.ts`.
 """
 import json
 import logging
@@ -44,6 +47,7 @@ _lock = threading.Lock()  # guards _snapshot / _client / _topic
 _refresh = threading.Event()
 _client = None
 _topic: str | None = None
+_service_topic: str | None = None
 _snapshot: dict = {}
 _last_flags: list[str] | None = None  # flags of the last reachable reading, for roll-change detection
 
@@ -59,6 +63,20 @@ def now_iso() -> str:
 
 def status_topic(topic_name: str) -> str:
     return f"{topic_name}/status"
+
+
+def service_topic(topic_name: str) -> str:
+    return f"{topic_name}/service"
+
+
+def service_payload(topic_name: str, online: bool, ts: str | None = None) -> bytes:
+    """`<topicName>/service` payload. The Last Will (ts=None) carries no time: it is fixed at CONNECT."""
+    payload: dict = {"topicName": topic_name, "serviceOnline": online}
+    if online:
+        payload["serviceVersion"] = SERVICE_VERSION
+    if ts is not None:
+        payload["ts"] = ts
+    return json.dumps(payload).encode()
 
 
 def initial_snapshot(cfg: AppConfig) -> dict:
@@ -82,13 +100,12 @@ def initial_snapshot(cfg: AppConfig) -> dict:
     }
 
 
-def build_payload(snapshot: dict, online: bool, ts: str) -> bytes:
+def build_payload(snapshot: dict, ts: str) -> bytes:
     """§5 payload, keys in spec order; service counters / media from consumables."""
     service = consumables.snapshot_fields()
     payload = {
         "topicName": snapshot["topicName"],
         "ts": ts,
-        "serviceOnline": online,
         **{k: v for k, v in snapshot.items() if k != "topicName"},
     }
     payload["counters"] = {**snapshot["counters"], **service["counters"]}
@@ -98,14 +115,23 @@ def build_payload(snapshot: dict, online: bool, ts: str) -> bytes:
 
 
 def init(client, cfg: AppConfig) -> None:
-    """Bind the MQTT client and set the Last Will. Call before client.connect()."""
-    global _client, _topic, _snapshot
+    """Bind the MQTT client and set the Last Will on `<topicName>/service`. Call before client.connect()."""
+    global _client, _topic, _service_topic, _snapshot
     with _lock:
         _client = client
         _topic = status_topic(cfg.mqtt.topic)
+        _service_topic = service_topic(cfg.mqtt.topic)
         _snapshot = initial_snapshot(cfg)
-        will = build_payload(_snapshot, online=False, ts=now_iso())
-    client.will_set(_topic, will, qos=1, retain=True)
+    client.will_set(_service_topic, service_payload(cfg.mqtt.topic, online=False), qos=1, retain=True)
+
+
+def publish_service(online: bool):
+    """Publish `<topicName>/service` retained (QoS 1): true on (re)connect, false on graceful shutdown."""
+    with _lock:
+        if _client is None:
+            return None
+        client, topic, topic_name = _client, _service_topic, _snapshot["topicName"]
+    return client.publish(topic, service_payload(topic_name, online, now_iso()), qos=1, retain=True)
 
 
 def snapshot() -> dict:
@@ -145,16 +171,12 @@ def update(fields: dict) -> None:
 
 
 def publish() -> None:
-    """Publish the snapshot retained (QoS 1) and refresh the Last Will with it."""
+    """Publish the snapshot retained (QoS 1) to `<topicName>/status`."""
     with _lock:
         if _client is None:
             return
-        ts = now_iso()
-        payload = build_payload(_snapshot, online=True, ts=ts)
-        will = build_payload(_snapshot, online=False, ts=ts)
+        payload = build_payload(_snapshot, ts=now_iso())
         client, topic = _client, _topic
-    # will_set takes effect on the next (re)connect; paho reuses it on reconnect.
-    client.will_set(topic, will, qos=1, retain=True)
     client.publish(topic, payload, qos=1, retain=True)
 
 
@@ -271,16 +293,15 @@ def _probe_tsc(printer) -> dict:
 
 
 def poll_health(interval: float | None) -> None:
-    """Status thread: probe + publish every `interval` s and on request.
+    """Status thread: probe + publish at startup, every `interval` s and on request.
 
-    The startup probe runs in main.py before connect (for the Last Will).
     `interval` None/0 disables the periodic heartbeat; the snapshot is then still
     published at startup, on (re)connect and after prints / commands.
     """
     while True:
+        refresh()
         _refresh.wait(interval or None)
         _refresh.clear()
-        refresh()
 
 
 def heartbeat_interval(cfg: AppConfig) -> float | None:

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 import logging
+import signal
 import ssl
 import threading
 from logging.handlers import RotatingFileHandler
@@ -38,6 +39,23 @@ def _configure_file_logging(config: AppConfig) -> None:
     logger.info("File logging enabled: %s", log_path)
 
 
+def _make_shutdown_handler(client, on_stopped=None):
+    """SIGTERM/SIGINT: publish serviceOnline false, then disconnect cleanly.
+
+    A clean DISCONNECT suppresses the Last Will, so the false payload is
+    published explicitly. paho writes it before the queued DISCONNECT;
+    waiting for its ack here would block the network loop running in this
+    (main) thread.
+    """
+    def handler(signum, frame):
+        logger.info("Shutting down (signal %s)", signum)
+        status.publish_service(online=False)
+        client.disconnect()
+        if on_stopped:
+            on_stopped()
+    return handler
+
+
 if __name__ == "__main__":
     logger.info("Label printer service starting")
     config = get_config()
@@ -53,8 +71,7 @@ if __name__ == "__main__":
         client = mqtt_client.Client(mqtt_client.CallbackAPIVersion.VERSION2)
         client.tls_set(tls_version=ssl.PROTOCOL_TLS_CLIENT)
         client.username_pw_set(username=config.mqtt.auth.username, password=config.mqtt.auth.password)
-        status.init(client, config)  # sets the Last Will, must precede connect()
-        status.refresh()  # first probe, so the will sent with CONNECT carries the printer's identity/state
+        status.init(client, config)  # sets the Last Will on <topic>/service, must precede connect()
         client.connect(host=config.mqtt.hostname, port=config.mqtt.port)
         client.on_connect = mqtt.on_connect
         client.on_disconnect = mqtt.on_disconnect
@@ -80,9 +97,16 @@ if __name__ == "__main__":
             root = tk.Tk()
             root.withdraw()  # only Toplevel previews are shown, no root window
             root.after(0, test_preview.poll, root)
+            handler = _make_shutdown_handler(client, on_stopped=root.quit)
+            signal.signal(signal.SIGTERM, handler)
+            signal.signal(signal.SIGINT, handler)
             client.loop_start()
             root.mainloop()
+            client.loop_stop()
         else:
+            handler = _make_shutdown_handler(client)
+            signal.signal(signal.SIGTERM, handler)
+            signal.signal(signal.SIGINT, handler)
             client.loop_forever()
     else:
         logger.error("Configuration was not provided")

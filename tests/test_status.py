@@ -9,21 +9,41 @@ from printer_service.printers import device_lock
 
 from conftest import TOPIC
 
-SPEC_KEYS = ["topicName", "ts", "serviceOnline", "serviceVersion", "reachable", "lastSeen", "type", "model",
+SPEC_KEYS = ["topicName", "ts", "serviceVersion", "reachable", "lastSeen", "type", "model",
              "serial", "firmware", "statusCode", "flags", "warnings", "since", "counters", "lastMediaChange",
              "lastMedia"]
 STATUS_TOPIC = f"{TOPIC}/status"
+SERVICE_TOPIC = f"{TOPIC}/service"
 
 
 def last_status(client):
     return client.on(STATUS_TOPIC)[-1]
 
 
-def test_last_will_config(client):
+def test_last_will_on_service_topic(client):
     topic, payload, qos, retain = client.will
-    assert (topic, qos, retain) == (STATUS_TOPIC, 1, True)
-    assert payload["serviceOnline"] is False
-    assert list(payload) == SPEC_KEYS
+    assert (topic, qos, retain) == (SERVICE_TOPIC, 1, True)
+    assert payload == {"topicName": TOPIC, "serviceOnline": False}
+
+
+def test_publish_service_online_and_offline(client):
+    status.publish_service(online=True)
+    topic, payload, qos, retain = client.published[-1]
+    assert (topic, qos, retain) == (SERVICE_TOPIC, 1, True)
+    assert payload == {"topicName": TOPIC, "serviceOnline": True, "serviceVersion": status.SERVICE_VERSION,
+                       "ts": payload["ts"]}
+    assert payload["ts"]
+    status.publish_service(online=False)
+    topic, payload, qos, retain = client.published[-1]
+    assert (topic, qos, retain) == (SERVICE_TOPIC, 1, True)
+    assert payload == {"topicName": TOPIC, "serviceOnline": False, "ts": payload["ts"]}
+
+
+def test_status_publish_never_touches_will_or_service(client):
+    will = client.will
+    status.refresh()
+    assert client.will == will
+    assert client.on(SERVICE_TOPIC) == []
 
 
 def test_publish_retained_qos1_with_spec_shape(client, fake_tsc):
@@ -33,7 +53,8 @@ def test_publish_retained_qos1_with_spec_shape(client, fake_tsc):
     assert (topic, qos, retain) == (STATUS_TOPIC, 1, True)
     assert list(payload) == SPEC_KEYS
     assert payload["topicName"] == TOPIC
-    assert payload["serviceOnline"] is True
+    assert "serviceOnline" not in payload
+    assert payload["serviceVersion"] == status.SERVICE_VERSION
     assert payload["reachable"] is True and payload["lastSeen"]
     assert payload["type"] == "tsc"
     assert (payload["model"], payload["serial"], payload["firmware"]) == ("TC300", "SN123", "V1.0 EZ")
@@ -41,12 +62,6 @@ def test_publish_retained_qos1_with_spec_shape(client, fake_tsc):
     assert payload["warnings"] == ["paper_low", "ribbon_low"]
     assert payload["counters"] == {"labelsTotal": 182340, "mileageM": 5321, "labelsPrinted": 0, "ribbonMm": 0}
     assert payload["lastMediaChange"] is None and payload["lastMedia"] is None
-
-
-def test_will_follows_last_snapshot(client):
-    status.refresh()
-    assert client.will[1]["model"] == "TC300"
-    assert client.will[1]["serviceOnline"] is False
 
 
 def test_flags_decoded_worst_first(client, fake_tsc):
@@ -125,12 +140,12 @@ def test_heartbeat_every_interval(monkeypatch):
 
 
 def test_request_refresh_wakes_poll_without_interval(monkeypatch):
-    t, calls, _ = _run_poll(monkeypatch, None, 1)
+    t, calls, _ = _run_poll(monkeypatch, None, 2)
     time.sleep(0.2)
-    assert calls == []  # no periodic heartbeat when disabled
+    assert len(calls) == 1  # startup probe only, no periodic heartbeat when disabled
     status.request_refresh()
     t.join(2)
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 def test_heartbeat_interval_per_printer(tsc_config):

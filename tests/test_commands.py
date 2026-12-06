@@ -178,3 +178,12 @@ def test_mqtt_subscribes_cmd_separately(tsc_config, client):
                            publish=client.publish)
     mqtt.on_connect(fake, tsc_config, None, SimpleNamespace(value=0), None)
     assert subs == [[(TOPIC, 0), (f"{TOPIC}/cmd", 1)]]
+
+
+def test_on_connect_publishes_service_online_and_status(tsc_config, client):
+    from printer_service import mqtt
+    fake = SimpleNamespace(subscribe=lambda topics: None, publish=client.publish)
+    mqtt.on_connect(fake, tsc_config, None, SimpleNamespace(value=0), None)
+    topics = [(t, q, r) for t, _p, q, r in client.published]
+    assert topics == [(f"{TOPIC}/service", 1, True), (f"{TOPIC}/status", 1, True)]
+    assert client.on(f"{TOPIC}/service")[-1]["serviceOnline"] is True

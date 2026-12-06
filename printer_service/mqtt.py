@@ -46,7 +46,8 @@ def on_connect(client, obj: AppConfig, connect_flags, reason_code, properties):
         logger.info("MQTT: connected")
         # Print topic subscribed exactly, so <topic>/cmd needs its own subscription.
         client.subscribe([(obj.mqtt.topic, 0), (commands.cmd_topic(obj.mqtt.topic), 1)])
-        # Overwrite a Last Will the broker may have published for a previous connection.
+        # Overwrites a Last Will the broker may have published for a previous connection.
+        status.publish_service(online=True)
         status.publish()
     else:
         logger.error("MQTT: connection failed (reason %s)", reason_code)
