@@ -1,7 +1,7 @@
 import json
 import logging
 
-from printer_service import status, worker
+from printer_service import commands, status, worker
 from printer_service.cache import cache_get, cache_set
 from printer_service.config import AppConfig
 from printer_service.imaging import fetch_image
@@ -44,7 +44,8 @@ def message_handle(client, config: AppConfig, message):
 def on_connect(client, obj: AppConfig, connect_flags, reason_code, properties):
     if reason_code.value == 0:
         logger.info("MQTT: connected")
-        client.subscribe(obj.mqtt.topic)
+        # Print topic subscribed exactly, so <topic>/cmd needs its own subscription.
+        client.subscribe([(obj.mqtt.topic, 0), (commands.cmd_topic(obj.mqtt.topic), 1)])
         # Overwrite a Last Will the broker may have published for a previous connection.
         status.publish()
     else:

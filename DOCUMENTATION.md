@@ -218,6 +218,26 @@ Implements spec §6. Neither printer reports remaining labels / ribbon, so the s
 - **Roll-change detection** (in `status.update`): when a reachable reading no longer has a flag the previous reachable reading had — `out_of_ribbon` → `ribbon_restored`, `out_of_paper` → `paper_restored`, `head_opened` → `head_closed` (most specific wins) — `lastMediaChange = {ts, cause, counters}` is overwritten. Only transitions seen by a probe count (a head open/close between two heartbeats is missed).
 - **State file**: `config/state.json` (relative to the working directory, next to `config/config.yaml`; gitignored). Written atomically (tmp + `os.replace`) after every change, loaded at startup. Deleting it restarts the counters at 0, which invalidates the roll baselines stored in MSS.
 
+## Commands (`printer_service/commands.py`)
+
+Implements spec §8. The service subscribes to `<mqtt.topic>/cmd` (QoS 1, its own subscription — the print topic is subscribed exactly and doesn't match it) and replies on `<mqtt.topic>/result`, using the O2 SIM worker's field names:
+
+```json
+{ "request_id": "b1f…", "cmd": "restart" }
+{ "request_id": "b1f…", "status": "received", "ts": "…" }
+{ "request_id": "b1f…", "status": "ok", "error": null, "ts": "…" }
+```
+
+`received` is published from the MQTT callback right after the command is accepted; the command then runs in its own thread and ends with `ok` or `error` (with `error` text). Invalid JSON, a missing `request_id` or an unknown `cmd` get a single `error` reply (`request_id: null` when it couldn't be read).
+
+| `cmd` | Behaviour |
+|---|---|
+| `restart` | TSC: `ESC!C` (restart without AUTO.BAS; never `ESC!R`, which deletes downloaded files). Brother: USB reset. Waits up to 15 s for a running print (`device_lock`), else `error: printer busy printing`. With `"target": "service"` the process re-execs itself (`os.execv`) once `received` is delivered — no final result. |
+| `test_print` | Service-made label (`TEST`, topic, local time) at the pixel size of the last printed job (`lastJobSize` in the state file; before the first job TSC 584x280 / Brother 696x271), queued through the normal print path (batching, status verification, counters) with no `print_id`, so no confirmPrint. `ok` when it printed, `error` with the failure note key otherwise, or after 20 s. |
+| `refresh_status` | Immediate probe + status publish (waits up to 15 s for a running print), then `ok`. |
+
+Only the MSS MQTT user should be allowed to publish to `+/cmd` (broker ACL, not enforced by the service).
+
 ## Test mode
 
 Setting `TEST_MODE=1` (or `true`) in the environment before starting the process switches every "print" into showing a Tk preview window instead of touching a real printer (or, for multi-column jobs, saving a composited PNG to disk). This lets the whole MQTT→fetch→convert→batch pipeline be exercised without hardware. Tk objects can only be touched from the main thread, so `test_preview.py` uses a thread-safe queue (`_test_ui_queue`) that worker threads push `(image, title)` onto, drained by a `root.after`-scheduled poll loop running on Tk's own main loop (started in `main.py` alongside `client.loop_start()`).

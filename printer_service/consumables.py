@@ -31,7 +31,8 @@ MEDIA_CHANGE_CAUSES = [
 ]
 
 _lock = threading.Lock()
-_state: dict = {"labelsPrinted": 0, "ribbonMm": 0.0, "lastMediaChange": None, "lastMedia": None}
+# lastJobSize: [width, height] px of the last printed job, the label size test_print uses.
+_state: dict = {"labelsPrinted": 0, "ribbonMm": 0.0, "lastMediaChange": None, "lastMedia": None, "lastJobSize": None}
 
 
 def _now_iso() -> str:
@@ -71,14 +72,21 @@ def _save() -> None:
         logger.error("Failed to persist consumables state to %s: %s", STATE_PATH, e)
 
 
-def add_printed(labels: int, ribbon_mm: float = 0.0, media: dict | None = None) -> None:
-    """Count physically printed labels / ribbon and remember the media of the job."""
+def add_printed(labels: int, job_size: tuple[int, int], ribbon_mm: float = 0.0, media: dict | None = None) -> None:
+    """Count physically printed labels / ribbon and remember the size / media of the job."""
     with _lock:
         _state["labelsPrinted"] += labels
         _state["ribbonMm"] += ribbon_mm
+        _state["lastJobSize"] = list(job_size)
         if media is not None:
             _state["lastMedia"] = media
         _save()
+
+
+def last_job_size() -> tuple[int, int] | None:
+    with _lock:
+        size = _state["lastJobSize"]
+    return tuple(size) if size else None
 
 
 def media_change_cause(prev_flags: list[str] | None, new_flags: list[str]) -> str | None:

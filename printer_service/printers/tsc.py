@@ -292,6 +292,20 @@ def query_extended_status(address: str, port: int, timeout: float = 2.0) -> byte
     return data[start + 1:start + 5]
 
 
+def restart(address: str, port: int, timeout: float = 2.0) -> None:
+    """ESC!C: restart the printer without running AUTO.BAS (V5.23 EZ+).
+
+    Never ESC!R -- it deletes files downloaded to printer memory.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((address, port))
+        s.sendall(b"\x1b!C")
+    finally:
+        s.close()
+
+
 def query_setting(address: str, port: int, app: str, sec: str, key: str, timeout: float = 2.0) -> str | None:
     """OUT GETSETTING$(app, sec, key): GETSETTING$ only returns data when wrapped in OUT.
 

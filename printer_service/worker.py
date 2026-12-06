@@ -53,6 +53,16 @@ def confirm_all(print_ids: list, status: int, note: str | None = None) -> None:
                 logger.error("confirmPrint failed for id=%s status=%d: %s", pid, status, e)
 
 
+def _notify(jobs: list, error: Exception | None) -> None:
+    """Call each job's optional on_done(error) once (service-made jobs, e.g. test_print)."""
+    seen = set()
+    for j in jobs:
+        on_done = j.get('on_done')
+        if on_done and id(j) not in seen:
+            seen.add(id(j))
+            on_done(error)
+
+
 def _print_batch(batch: list) -> None:
     job = batch[0]
     count = len(batch)
@@ -68,6 +78,7 @@ def _print_batch(batch: list) -> None:
         test_preview.show_test_window(label_img, title)
         logger.info("TEST MODE: displayed %s", title)
         confirm_all(print_ids, status=1)
+        _notify(batch, None)
         return
 
     if isinstance(cfg.printer, BrotherQlPrinterConfig):
@@ -80,7 +91,7 @@ def _print_batch(batch: list) -> None:
         def _on_printed(i: int) -> None:
             nonlocal confirmed
             logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
-            consumables.add_printed(1)
+            consumables.add_printed(1, (job['width'], job['height']))
             confirm_all([print_ids[i]], status=1)
             confirmed = i + 1
 
@@ -88,12 +99,15 @@ def _print_batch(batch: list) -> None:
             with device_lock:
                 brother.print_labels(label_img, count, cfg.printer.model, cfg.printer.identifier, on_printed=_on_printed)
             logger.info("Batch complete: %d/%d labels printed (url=%s)", confirmed, count, job['url'])
+            _notify(batch, None)
         except Exception as e:
             logger.error(
                 "Error printing to Brother QL after %d/%d labels (url=%s): %s",
                 confirmed, count, job['url'], e,
             )
             confirm_all(print_ids[confirmed:], status=2, note=failure_note(e))
+            _notify(batch[:confirmed], None)
+            _notify(batch[confirmed:], e)
     else:
         confirmed = 0
         cmd_prefix = tsc.select_print_command(job['msg_rx'])
@@ -103,7 +117,7 @@ def _print_batch(batch: list) -> None:
             nonlocal confirmed
             logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
             # Single-column: one label per row -> ribbon advances label height + gap.
-            consumables.add_printed(1, media['heightMm'] + media['gapMm'], media)
+            consumables.add_printed(1, (job['width'], job['height']), media['heightMm'] + media['gapMm'], media)
             confirm_all([print_ids[i]], status=1)
             confirmed = i + 1
 
@@ -111,12 +125,15 @@ def _print_batch(batch: list) -> None:
             with device_lock:
                 tsc.print_batch(cfg.printer.address, cfg.printer.port, job['msg_rx'], tsc_bitmap, count, on_printed=_on_printed)
             logger.info("Batch complete: %d/%d labels printed (url=%s)", confirmed, count, job['url'])
+            _notify(batch, None)
         except Exception as e:
             logger.error(
                 "Error printing to TSC after %d/%d labels (url=%s): %s",
                 confirmed, count, job['url'], e,
             )
             confirm_all(print_ids[confirmed:], status=2, note=failure_note(e))
+            _notify(batch[:confirmed], None)
+            _notify(batch[confirmed:], e)
 
 
 def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
@@ -141,6 +158,7 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
             composite_img.save(out_path)
             logger.info("TEST MODE: saved composite to %s", out_path)
             confirm_all(print_ids, status=1)
+            _notify(jobs, None)
             return
 
         bitmaps = [imaging.to_bitmap_bytes(img) for img in images] if margin_px \
@@ -150,12 +168,14 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
             tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
         # Every column is printed, padding duplicates included; the row uses ribbon once.
         media = tsc.media_of(mc_cfg['tspl_size'], mc_cfg['tspl_gap'])
-        consumables.add_printed(len(jobs), media['heightMm'] + media['gapMm'], media)
+        consumables.add_printed(len(jobs), (jobs[0]['width'], jobs[0]['height']), media['heightMm'] + media['gapMm'], media)
         logger.info("Multi-column print OK: %d labels, print_ids=%s", len(print_ids), print_ids)
         confirm_all(print_ids, status=1)
+        _notify(jobs, None)
     except Exception as e:
         logger.error("Error printing multi-column to TSC (print_ids=%s): %s", print_ids, e)
         confirm_all(print_ids, status=2, note=failure_note(e))
+        _notify(jobs, e)
 
 
 def print_worker() -> None:

@@ -22,6 +22,7 @@ No tests, no linter configured.
 - `imaging.py` — image fetch + PCX/bitmap conversion, multi-column compositing
 - `status.py` — retained status snapshot on `<topic>/status` + Last Will, status thread `poll_health()` (probe + publish)
 - `consumables.py` — persistent `labelsPrinted` / `ribbonMm` counters + roll-change detection, state in `config/state.json` (gitignored)
+- `commands.py` — `<topic>/cmd` handler (`restart`, `test_print`, `refresh_status`), replies on `<topic>/result`
 - `cache.py` — TTL image cache
 - `printers/__init__.py` — `device_lock` (serializes all printer I/O across worker, status thread, commands), `UnsupportedSizeError`
 - `printers/tsc.py` — TSPL label-size table + `select_print_command()`, status queries (`ESC!?`, `ESC!S`, `GETSETTING$`, `~!@`)
@@ -44,7 +45,7 @@ Subscribes to an MQTT topic, receives print jobs, downloads the label image, and
 
 `config/config.yaml` (gitignored, template at `config/config.example.yaml`). Validated at startup with Pydantic `AppConfig`. Printer type uses a discriminated union on `type: tsc | brother_ql`.
 
-MQTT uses TLS (`port: 8883`). Auto-reconnect is enabled via `reconnect_delay_set(1, 30)`. Besides the print topic the service publishes `<topic>/status` (retained, Last Will); spec: `doc/MSS_PRINTER_VIEW_DATA.md`.
+MQTT uses TLS (`port: 8883`). Auto-reconnect is enabled via `reconnect_delay_set(1, 30)`. Besides the print topic the service publishes `<topic>/status` (retained, Last Will), subscribes `<topic>/cmd` and replies on `<topic>/result`; spec: `doc/MSS_PRINTER_VIEW_DATA.md`.
 
 Optional `logging` block (`path`, `level`, `max_bytes`, `backup_count`) enables rotating file logging alongside console (`RotatingFileHandler`). `path` may be a file or a directory (dir gets `printer-tsc.log`); omit for console-only. Wired in `main.py`'s `_configure_file_logging()`.
 

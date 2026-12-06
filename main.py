@@ -8,7 +8,7 @@ from pathlib import Path
 
 import paho.mqtt.client as mqtt_client
 
-from printer_service import consumables, mqtt, runtime, status, test_preview, worker
+from printer_service import commands, consumables, mqtt, runtime, status, test_preview, worker
 from printer_service.config import AppConfig, get_config
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s %(message)s'
@@ -60,6 +60,7 @@ if __name__ == "__main__":
         client.on_disconnect = mqtt.on_disconnect
         client.on_subscribe = mqtt.on_subscribe
         client.message_callback_add(sub=config.mqtt.topic, callback=mqtt.message_handle)
+        client.message_callback_add(sub=commands.cmd_topic(config.mqtt.topic), callback=commands.handle)
         client.user_data_set(userdata=config)
         client.reconnect_delay_set(min_delay=1, max_delay=30)
 

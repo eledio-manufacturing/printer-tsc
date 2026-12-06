@@ -2,7 +2,7 @@ import os
 import tempfile
 
 import requests
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from printer_service import runtime
 
@@ -27,6 +27,21 @@ def fetch_image(url: str) -> tuple[Image.Image, bytes]:
             os.remove(path)
 
     return label_img, to_bitmap_bytes(label_img)
+
+
+def text_label(width: int, height: int, lines: list[str]) -> Image.Image:
+    """White L-mode label of the given pixel size with `lines` centered, largest font that fits."""
+    img = Image.new('L', (width, height), color=255)
+    draw = ImageDraw.Draw(img)
+    size = max(6, height // (len(lines) + 1))
+    font = ImageFont.load_default(size=size)
+    while size > 6 and max(draw.textlength(line, font=font) for line in lines) > width * 0.95:
+        size -= 1
+        font = ImageFont.load_default(size=size)
+    line_h = height / len(lines)
+    for i, line in enumerate(lines):
+        draw.text((width / 2, line_h * (i + 0.5)), line, font=font, fill=0, anchor="mm")
+    return img
 
 
 def to_bitmap_bytes(img: Image.Image) -> bytes:

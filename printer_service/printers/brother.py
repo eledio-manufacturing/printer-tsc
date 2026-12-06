@@ -117,6 +117,16 @@ def check_status(model: str, identifier: str) -> None:
     logger.debug("Pre-print status OK: phase=%s media=%s", result.get('phase_type'), result.get('media_type'))
 
 
+def reset_usb() -> bool:
+    """USB-reset the Brother printer and let it re-enumerate. False if no device found."""
+    dev = usb.core.find(idVendor=0x04f9)
+    if dev is None:
+        return False
+    dev.reset()
+    time.sleep(1)  # device re-enumerates after reset; let it settle before reopening
+    return True
+
+
 def query_flags(model: str, identifier: str) -> tuple[bool, list[str]] | None:
     """Background status query for the status snapshot: (reachable, flag keys).
 
@@ -138,11 +148,8 @@ def query_flags(model: str, identifier: str) -> tuple[bool, list[str]] | None:
                 if attempt:
                     logger.debug("Brother status query failed after reset: %s", e)
                     return False, []
-                dev = usb.core.find(idVendor=0x04f9)
-                if dev is None:
+                if not reset_usb():
                     return False, []
-                dev.reset()
-                time.sleep(1)
     except Exception as e:  # USBError, no libusb backend, device vanished mid-query
         logger.debug("Brother status query failed: %s", e)
         return False, []
@@ -157,10 +164,7 @@ def print_labels(label_img: Image.Image, count: int, model: str, identifier: str
         label_img = label_img.resize(upscale_target, Image.Resampling.LANCZOS)
     label_size, dpi_600 = select_brother_label_size(*label_img.size)
     if identifier.startswith('usb://'):
-        dev = usb.core.find(idVendor=0x04f9)
-        if dev:
-            dev.reset()
-            time.sleep(1)  # device re-enumerates after reset; let it settle before reopening
+        reset_usb()
     check_status(model, identifier)
     # A single multi-image raster stream jams reliably on the trailing cut (reproduced
     # 2/2, with and without a blank trailing label appended -- not a software cut-command
