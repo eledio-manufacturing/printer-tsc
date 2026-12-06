@@ -45,15 +45,15 @@ flowchart LR
     GQL <--> DB
     GQL -- "publish job → topicName" --> B
     GQL -- "publish → topicName/cmd" --> B
-    B -- "read retained topicName/status<br/>wait topicName/result" --> GQL
+    B -- "read retained topicName/status + /service<br/>wait topicName/result" --> GQL
     B -- "job, cmd" --> SVC
-    SVC -- "publish retained topicName/status (+ Last Will)<br/>publish topicName/result" --> B
+    SVC -- "publish retained topicName/status<br/>retained topicName/service (+ Last Will)<br/>publish topicName/result" --> B
     SVC <-- "TSPL / USB raster, ESC!? status" --> P
     SVC -- "status 1|2, note" --> CP
     CP --> DB
 ```
 
-Exists today: job publish to `topicName`, image fetch, print, `confirmPrint`. New: everything on `/status`, `/cmd`, `/result`.
+Exists today: job publish to `topicName`, image fetch, print, `confirmPrint`. New: everything on `/status`, `/service`, `/cmd`, `/result`.
 
 ## 2. Naming
 
@@ -108,11 +108,15 @@ MQTT, reusing the existing broker connection (decided). Broker: `mqtts://mqtt.el
 
 - Topic `<topicName>/status`, **retained**, QoS 1 (`<topicName>` = `mqtt.topic` = `Printer.topicName`).
 - Published on every change and at least every `health_poll_interval` as heartbeat.
-- MQTT Last Will on `<topicName>/status` itself, retained, with `serviceOnline: false` and the other fields of the last snapshot unchanged, so MSS can tell "service down" apart from "printer unreachable". Same pattern as the O2 SIM worker's `simcard/status` (`BE/src/services/simCard.service.ts:116-117`).
+- Service liveness on a separate topic `<topicName>/service`, **retained**, QoS 1, so MSS can tell "service down" apart from "printer unreachable":
+  - on every (re)connect: `{"topicName": "printers/tsc-a1", "serviceOnline": true, "serviceVersion": "1.4.0", "ts": "…"}`;
+  - on graceful shutdown, before a clean disconnect: `{"topicName": "…", "serviceOnline": false, "ts": "…"}`;
+  - MQTT Last Will (crash, network loss): `{"topicName": "…", "serviceOnline": false}` (no `ts`).
+- The Last Will is on `/service`, not on `/status`: the broker fixes the will's payload at CONNECT, so a will on `/status` would replace the last heartbeat with a snapshot from connect time and lose its `ts` / `lastSeen`. On `/service` the last real snapshot stays retained on `/status`, and MSS computes "Bez odezvy N min" from `status.ts`. Similar to the O2 SIM worker's `simcard/status` will (`BE/src/services/simCard.service.ts:116-117`).
 
 ### How MSS reads it
 
-The MSS backend runs only as Lambda functions (`BE/serverless.yml:84-115`); it has no long-running process and no MQTT subscriber. MSS reads statuses **on demand**: a new GraphQL resolver connects, subscribes to the printers' status topics, collects the retained messages with a short timeout, disconnects and merges them with the `printer` rows by `topicName`. Precedent: `assertO2WorkerOnline` (`BE/src/services/simCard.service.ts:116-157`, 5 s timeout). The FE polls this resolver while the view is open; each load pays the retained-read latency.
+The MSS backend runs only as Lambda functions (`BE/serverless.yml:84-115`); it has no long-running process and no MQTT subscriber. MSS reads statuses **on demand**: a new GraphQL resolver connects, subscribes to the printers' status and service topics (`printers/+/status` and `printers/+/service` in the same connection), collects the retained messages with a short timeout, disconnects and merges them with the `printer` rows by `topicName`. Precedent: `assertO2WorkerOnline` (`BE/src/services/simCard.service.ts:116-157`, 5 s timeout). The FE polls this resolver while the view is open; each load pays the retained-read latency.
 
 
 ```mermaid
@@ -124,7 +128,8 @@ sequenceDiagram
     participant G as MSS GraphQL (Lambda)
     participant F as MSS frontend
 
-    S->>B: connect, Last Will = topicName/status {serviceOnline:false}
+    S->>B: connect, Last Will = topicName/service {serviceOnline:false}
+    S->>B: publish retained topicName/service {serviceOnline:true, ts}
     loop every health_poll_interval (heartbeat) and on change
         S->>P: ESC!? (TSC) / status request (Brother)
         P-->>S: status byte / errors[]
@@ -132,13 +137,13 @@ sequenceDiagram
     end
     loop while /printer is open (FE polling)
         F->>G: query printers with status
-        G->>B: connect, subscribe printers/+/status
+        G->>B: connect, subscribe printers/+/status and printers/+/service
         B-->>G: retained snapshots
         G->>G: wait ≤ timeout, disconnect, merge by topicName
         G-->>F: Printer rows + status
-        F->>F: flags → Tag severity, lastSeen → "Bez odezvy N min"
+        F->>F: flags → Tag severity, lastSeen or status.ts → "Bez odezvy N min"
     end
-    Note over S,B: service dies → broker publishes Last Will → serviceOnline:false
+    Note over S,B: service dies → broker publishes Last Will on topicName/service → serviceOnline:false, topicName/status keeps the last snapshot
 ```
 
 ### Payload
@@ -147,7 +152,6 @@ sequenceDiagram
 {
   "topicName": "printers/tsc-a1",
   "ts": "2026-10-17T14:32:05Z",
-  "serviceOnline": true,
   "serviceVersion": "1.4.0",
   "reachable": true,
   "lastSeen": "2026-10-17T14:32:05Z",
@@ -177,6 +181,8 @@ sequenceDiagram
 | Field | Meaning / source |
 |---|---|
 | `topicName` | `mqtt.topic` = `Printer.topicName` |
+| `ts` | time of this snapshot (heartbeat). When `/service` says `serviceOnline: false`, the offline duration counts from here |
+| `serviceVersion` | service version (also in `/service`) |
 | `reachable` / `lastSeen` | last successful status query |
 | `model`, `serial`, `firmware` | TSC `OUT GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried at startup; Brother from config |
 | `statusCode` | raw `ESC!?` byte (TSC) |
@@ -188,6 +194,15 @@ sequenceDiagram
 | `counters.labelsPrinted`, `counters.ribbonMm` | service-side monotonic counters, see §6 |
 | `lastMediaChange` | last suspected roll change: time, cause, and service counters at that moment, see §6 |
 | `lastMedia` | TSPL `SIZE`/`GAP` of the last printed job |
+
+`serviceOnline` is not part of the status payload; its single source is `<topicName>/service`:
+
+| Field (`/service`) | Meaning |
+|---|---|
+| `topicName` | as in status |
+| `serviceOnline` | `true` while the service is connected, `false` after graceful shutdown or from the Last Will |
+| `serviceVersion` | service version, only in the `true` message |
+| `ts` | time of the (re)connect or shutdown; absent in the Last Will (fixed at CONNECT) |
 
 ### Severity mapping
 
@@ -202,7 +217,7 @@ Flags combine (e.g. `0x0B` = ribbon + jam + head open), so the service sends all
 | `0x04` out_of_paper, `0x08` out_of_ribbon | `danger` | Došlé štítky / páska (printing stopped) |
 | `0x02` paper_jam, `0x80` other_error | `danger` | Zaseknutý papír / Chyba |
 | no reply (`reachable: false`) | `secondary` | Offline + "Bez odezvy N min" from `lastSeen` |
-| `serviceOnline: false` | `secondary` | Služba neběží + "Bez odezvy N min" from `ts` |
+| `serviceOnline: false` in `<topicName>/service` | `secondary` | Služba neběží + "Bez odezvy N min" from `status.ts` |
 
 ### Brother mapping
 
@@ -360,16 +375,16 @@ Commands must be authenticated by the broker ACL — only the MSS MQTT user (`MQ
 
 ## 9. Config changes
 
-None in the service. The print topic (`mqtt.topic`) identifies the printer: one service instance = one printer = one print topic = one `Printer.topicName`. `topicName` in payloads is that topic, and all new topics are derived from it: `<topicName>/status`, `<topicName>/cmd`, `<topicName>/result`.
+None in the service. The print topic (`mqtt.topic`) identifies the printer: one service instance = one printer = one print topic = one `Printer.topicName`. `topicName` in payloads is that topic, and all new topics are derived from it: `<topicName>/status`, `<topicName>/service`, `<topicName>/cmd`, `<topicName>/result`.
 
 Subtopics don't collide with print jobs: the service subscribes to `<topicName>` exactly, which does not match `<topicName>/cmd` — `cmd` gets its own subscription.
 
 Requirements on `topicName` (MSS enforces none today: `text NOT NULL`, no unique, FE validates only `min(2)`):
 
 - **Unique** — otherwise status → printer mapping is ambiguous and two services would consume the same jobs.
-- Under a common prefix, e.g. `printers/tsc-a1`, so MSS can read all statuses with one `printers/+/status` subscription. With flat topics (e.g. `print`) MSS has to subscribe per printer.
+- Under a common prefix, e.g. `printers/tsc-a1`, so MSS can read all statuses with one `printers/+/status` and one `printers/+/service` subscription. With flat topics (e.g. `print`) MSS has to subscribe per printer.
 
-When MSS deletes a printer (`printHistory` cascades), it publishes an empty retained message to `<topicName>/status` to clear it from the broker.
+When MSS deletes a printer (`printHistory` cascades), it publishes empty retained messages to `<topicName>/status` and `<topicName>/service` to clear them from the broker.
 
 ## 10. Required MSS changes
 
@@ -379,17 +394,17 @@ Not part of this service, listed so the data in §3–§8 can be used.
 |---|---|
 | `printer` table, `Printer` type, `PrinterUpdate` | `hall`, `area`; `labelsCapacity` (pcs), `ribbonCapacityM`; `mediaChangeHandledAt`; `labelsBaseline`, `ribbonBaselineMm`; unique constraint on `topicName` |
 | `printHistory` table, `PrintHistory` type | `confirmedAt` (set in `updatePrintHistoryState`); `labelId`, `itemId` (or a resolver parsing `labelUrl`); `printJobId` or `quantity` for grouping copies of one `printLabel` call |
-| GraphQL | resolver reading retained `<topicName>/status` for all printers (§5); mutation confirming a roll change (§6); mutations `restartPrinter`, `testPrint`, `refreshPrinterStatus` with the cmd/result wait (§8) |
+| GraphQL | resolver reading retained `<topicName>/status` and `<topicName>/service` for all printers (§5); mutation confirming a roll change (§6); mutations `restartPrinter`, `testPrint`, `refreshPrinterStatus` with the cmd/result wait (§8) |
 | Privileges | privilege for Restart / Tisk (today `/printer` needs `masterDataUpdate`; no printer-operation privilege exists) |
 | FE | severity → `Tag` mapping (§5), `note` / flag key → Czech text map (§7), roll-change confirmation, extended `/printer` page |
-| Printer deletion | clear retained `<topicName>/status` (§9) |
+| Printer deletion | clear retained `<topicName>/status` and `<topicName>/service` (§9) |
 
 ## 11. Decisions
 
 1. Transport: MQTT topics (no REST endpoints). MSS reads retained statuses on demand (no persistent subscriber).
 2. Toner / office printers: separate service, not implemented now.
 3. Brother QL: USB only, no network Brother printers — no "unknown" status state needed.
-4. Last Will on `<topicName>/status` itself.
+4. Last Will on `<topicName>/service`, not on `/status` (the will is fixed at CONNECT and would overwrite the last heartbeat); `serviceOnline` lives only on `/service`.
 5. `note` and `flags` are English keys; MSS translates.
 6. Naming follows MSS: `topicName`, `PrintHistory`, `PrintState`, `Tag` severities; commands follow the O2 SIM worker (`<topicName>/result`, `request_id`, `status: received|ok|error`).
 
@@ -399,4 +414,4 @@ Not part of this service, listed so the data in §3–§8 can be used.
 2. Should a test print appear in print history (would need MSS to create the row, i.e. trigger it through `printLabel` instead of `cmd`)?
 3. Which privilege gates Restart / Tisk.
 4. Label description / serial number: new `printHistory` columns vs. parsing `labelUrl`.
-5. Unverified: broker ACL for the MSS MQTT user (subscribe `+/status`, publish `+/cmd`) and current production `topicName` values (prefix, uniqueness).
+5. Unverified: broker ACL for the MSS MQTT user (subscribe `+/status`, `+/service`, `+/result`, publish `+/cmd`) and current production `topicName` values (prefix, uniqueness).
