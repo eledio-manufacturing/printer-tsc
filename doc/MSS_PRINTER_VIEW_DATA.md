@@ -25,6 +25,36 @@ Expanded history row shows the last `PrintHistory` rows: `confirmedAt`, `Label.n
 
 `getPrinters` takes no arguments (`BE/schema.graphql:290`). Status and model come from MQTT, not the DB, so filtering and sorting on them happen client-side (or in the resolver after merging).
 
+### Data flow
+
+```mermaid
+flowchart LR
+    subgraph MSS
+        FE["mss-frontend<br/>/printer (Tiskárny)"]
+        GQL["mss-backend GraphQL<br/>(Lambda)"]
+        CP["POST /api/confirmPrint<br/>(Lambda)"]
+        DB[("printer<br/>printHistory")]
+    end
+    B{{"MQTT broker<br/>mqtt.eledio.org:8883"}}
+    subgraph Line["One per printer"]
+        SVC["printer-tsc service"]
+        P["TSC / Brother QL printer"]
+    end
+
+    FE -- "GraphQL query / mutation" --> GQL
+    GQL <--> DB
+    GQL -- "publish job → topicName" --> B
+    GQL -- "publish → topicName/cmd" --> B
+    B -- "read retained topicName/status<br/>wait topicName/result" --> GQL
+    B -- "job, cmd" --> SVC
+    SVC -- "publish retained topicName/status (+ Last Will)<br/>publish topicName/result" --> B
+    SVC <-- "TSPL / USB raster, ESC!? status" --> P
+    SVC -- "status 1|2, note" --> CP
+    CP --> DB
+```
+
+Exists today: job publish to `topicName`, image fetch, print, `confirmPrint`. New: everything on `/status`, `/cmd`, `/result`.
+
 ## 2. Naming
 
 Names in this spec are MSS identifiers (`BE/schema.graphql`, `BE/src/db/schema.ts`); new fields follow MSS camelCase.
@@ -83,6 +113,33 @@ MQTT, reusing the existing broker connection (decided). Broker: `mqtts://mqtt.el
 ### How MSS reads it
 
 The MSS backend runs only as Lambda functions (`BE/serverless.yml:84-115`); it has no long-running process and no MQTT subscriber. MSS reads statuses **on demand**: a new GraphQL resolver connects, subscribes to the printers' status topics, collects the retained messages with a short timeout, disconnects and merges them with the `printer` rows by `topicName`. Precedent: `assertO2WorkerOnline` (`BE/src/services/simCard.service.ts:116-157`, 5 s timeout). The FE polls this resolver while the view is open; each load pays the retained-read latency.
+
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Printer
+    participant S as printer-tsc
+    participant B as MQTT broker
+    participant G as MSS GraphQL (Lambda)
+    participant F as MSS frontend
+
+    S->>B: connect, Last Will = topicName/status {serviceOnline:false}
+    loop every health_poll_interval (heartbeat) and on change
+        S->>P: ESC!? (TSC) / status request (Brother)
+        P-->>S: status byte / errors[]
+        S->>B: publish retained topicName/status (QoS 1)
+    end
+    loop while /printer is open (FE polling)
+        F->>G: query printers with status
+        G->>B: connect, subscribe printers/+/status
+        B-->>G: retained snapshots
+        G->>G: wait ≤ timeout, disconnect, merge by topicName
+        G-->>F: Printer rows + status
+        F->>F: flags → Tag severity, lastSeen → "Bez odezvy N min"
+    end
+    Note over S,B: service dies → broker publishes Last Will → serviceOnline:false
+```
 
 ### Payload
 
@@ -179,9 +236,53 @@ Neither TSC nor Brother QL reports remaining labels or ribbon length. TSC report
 - Only the latest detection is kept. If several happen before MSS reads the status, the latest wins — which is the one that matters for the current roll. A head open without an actual roll change only produces a detection the user can dismiss; baseline stays as is.
 - Lifetime counters (`labelsTotal`, `mileageM`) allow cross-checking the service's counters.
 
+```mermaid
+flowchart TD
+    A["Printer state change<br/>head closed / paper restored / ribbon restored"] --> B["Service overwrites lastMediaChange<br/>{ts, cause, counters} and persists it"]
+    B --> C["Retained topicName/status"]
+    C --> D{"MSS reads status:<br/>lastMediaChange.ts > Printer.mediaChangeHandledAt?"}
+    D -- no --> E["Show estimate<br/>n = capacity − (counters − baseline)"]
+    D -- yes --> F["View asks user:<br/>new roll? capacity?"]
+    F -- "confirm" --> G["Store baseline = lastMediaChange.counters<br/>capacity, mediaChangeHandledAt = ts"]
+    F -- "dismiss (head open only)" --> H["mediaChangeHandledAt = ts<br/>baseline unchanged"]
+    G --> E
+    H --> E
+```
+
+
 ## 7. Print history
 
 MSS creates the `printHistory` row (`printerId, userId, labelUrl, width, height`, state `Created`) before it publishes the job (`BE/src/services/label.service.ts:194-213`, QoS 0, not retained). It does **not** link `Label.name`, `Item.serialNumber`, `quantity` or `confirmedAt` to the row — those need MSS changes (§3, §10).
+
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant F as MSS frontend
+    participant G as MSS GraphQL (Lambda)
+    participant D as MSS DB
+    participant B as MQTT broker
+    participant S as printer-tsc
+    participant P as Printer
+    participant C as MSS REST (Lambda)
+
+    F->>G: printLabel(itemId, label, printer, quantity)
+    loop quantity times
+        G->>D: insert printHistory (state Created, timestamp, labelUrl, …)<br/>new: labelId, itemId, printJobId
+        G->>B: publish topicName {url, width, height, printHistoryId} (QoS 0)
+    end
+    B->>S: job
+    S->>C: GET labelUrl (/api/label, image)
+    S->>P: print (single / batched multi-column)
+    alt printed
+        S->>C: confirmPrint?id=…&status=1
+    else failed
+        S->>C: confirmPrint?id=…&status=2&note=paper_jam
+    end
+    C->>D: update state, note — new: confirmedAt = now
+    F->>G: Printer.history
+    G-->>F: rows, FE groups by printJobId and translates note
+```
 
 ### Print time
 
@@ -220,6 +321,34 @@ Service subscribes to `<topicName>/cmd`, replies on `<topicName>/result`. Field 
 ```
 
 `status`: `received` right after the command is accepted, then `ok` or `error` (with `error` text). MSS waits in the GraphQL resolver (Lambda) like the O2 flow (up to 25 s, `simCard.service.ts:81,186-230`); `received` without a final result within the timeout is shown as "odesláno, výsledek neznámý". No `received` within 5 s = service not running.
+
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant F as MSS frontend
+    participant G as MSS GraphQL (Lambda)
+    participant B as MQTT broker
+    participant S as printer-tsc
+    participant P as Printer
+
+    F->>G: restartPrinter / testPrint / refreshPrinterStatus
+    G->>B: subscribe topicName/result
+    G->>B: publish topicName/cmd {request_id, cmd}
+    B->>S: cmd
+    S->>B: topicName/result {request_id, status: received}
+    alt no received within 5 s
+        G-->>F: service not running
+    end
+    S->>P: ESC!C / test label / status poll
+    S->>B: topicName/result {request_id, status: ok | error}
+    B->>G: result
+    alt final result within 25 s
+        G-->>F: ok / error
+    else timeout after received
+        G-->>F: "odesláno, výsledek neznámý"
+    end
+```
 
 | `cmd` | Behaviour |
 |---|---|
