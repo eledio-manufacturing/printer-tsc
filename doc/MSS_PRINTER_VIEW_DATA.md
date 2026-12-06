@@ -1,63 +1,94 @@
 # Spec: data the printer service provides to MSS for the "Tiskárny" view
 
-Status: draft — data collection only. Implementing the view in MSS is out of scope.
+Status: draft — data collection. Implementing the view in MSS is out of scope, but the MSS changes the data depends on are listed in §10.
 
 Prototype of the view: <https://claude.ai/code/artifact/e5e468ca-01ef-4088-9e34-8bd3c97ae31d>
 
+Checked against `mss-backend` and `mss-frontend` (`main`, 2026-12-06). References `BE/…` and `FE/…` point into those repos.
+
 ## 1. The view
+
+MSS already has a page `/printer` titled "Tiskárny" (columns ID, Název, Topic; inline edit; gated by `masterDataUpdate`, `FE/src/pages/printers/Printers.tsx`, `FE/src/App.tsx:338`). The view described here **extends that page**, it is not a new one.
 
 A table of printers with filters (hall, status, model), a status legend and these columns:
 
 | Column | Content |
 |---|---|
-| Tiskárna | printer name |
-| Stav | primary status tag + optional secondary lines (severity `ok` / `warn` / `danger` / `offline` / `info`) |
+| Tiskárna | `Printer.name` |
+| Stav | primary status tag + optional secondary lines (severity, see §5) |
 | Umístění | hall + area (sortable) |
-| Spotřební materiál | labels `n/total ks`, ribbon `n/total m` (TSC), or CMYK toner % (office printers) — bar colored ≥50 % ok, ≥15 % warn, else danger |
+| Spotřební materiál | labels on roll `n/total ks`, ribbon `n/total m` (TSC), or CMYK toner % (office printers) — bar colored ≥50 % `success`, ≥15 % `warning`, else `danger` |
 | Model | printer model (sortable) |
 | Akce | print history (expandable row), Restart, Tisk (test print) |
 
-Expanded history row shows the last jobs: time, label description, quantity, serial number.
+Expanded history row shows the last `PrintHistory` rows: `confirmedAt`, `Label.name`, `quantity`, `Item.serialNumber`. MSS today shows history on a separate paginated page `/printer/:id` (columns ID, Stav, Čas, Uživatel, Akce with preview and "Opakovat tisk", `FE/src/pages/print-history/PrintHistory.tsx:86-100`); the expanded row is a short preview of it, the page stays.
 
-## 2. Field ownership
+`getPrinters` takes no arguments (`BE/schema.graphql:290`). Status and model come from MQTT, not the DB, so filtering and sorting on them happen client-side (or in the resolver after merging).
+
+## 2. Naming
+
+Names in this spec are MSS identifiers (`BE/schema.graphql`, `BE/src/db/schema.ts`); new fields follow MSS camelCase.
+
+| Name | Meaning in MSS |
+|---|---|
+| `Printer {id: Int!, name, topicName}` | table `printer` (`BE/src/db/schema.ts:380-387`). CRUD `getPrinters`, `getPrinter(id)`, `addPrinter`, `updatePrinter`, `deletePrinter`, input `PrinterUpdate`. |
+| `topicName` | `Printer.topicName`, the MQTT topic MSS publishes jobs to. Same value as the service's `mqtt.topic`; the service identifies itself by it. `Printer.id` is an integer the service doesn't know. |
+| `PrintHistory {id, printerId, state, timestamp, user, labelUrl, width, height, note}` | table `printHistory`, read via `Printer.history(limit, offset)`. `printHistoryId` in the job message = `PrintHistory.id`. |
+| `state` / `PrintState` | `Created=0` (sent, not confirmed), `Done=1`, `Error=2`. `confirmPrint` takes it as REST param `status`. |
+| `Label` | label **template** (`name, template, width, height`), not the physical label. |
+| `Item.serialNumber` | serial number of the printed item. |
+| `quantity` | `printLabel(…, quantity)` argument: number of copies of one print request. |
+| `success / warning / danger / secondary / info` | PrimeReact `Tag` severity (`FE/src/components/item-tags/ItemTag.tsx:9-21`). |
+
+"Roll" means the consumable (labels or ribbon) loaded in the printer.
+
+## 3. Field ownership
 
 | Field | Example | Source |
 |---|---|---|
-| `id`, `name` | `tsc-a1`, `TSC-A1` | **MSS** (printer registry). The printer id **is** the print topic (`mqtt.topic`) MSS already publishes jobs to — no new id (see §8). |
-| `hall`, `area` | `Hala A`, `Osazování SMT` | **MSS** only — printer doesn't know its location. |
-| `model` | `TSC TC-300` | **Service**. TSC: `~!T` or `OUT GETSETTING$("SYSTEM","INFORMATION","MODEL")`. Brother: `config.printer.model`. |
-| `status[]` | `[['ok','Online'],['info','Otevřená hlava']]` | **Service** (see §4). MSS derives the primary tag. |
+| `Printer.id`, `name`, `topicName` | `7`, `TSC-A1`, `printers/tsc-a1` | **MSS** (exists). The service identifies itself by `topicName` (see §9). |
+| `Printer.hall`, `Printer.area` | `Hala A`, `Osazování SMT` | **MSS**, new columns (§10) — printer doesn't know its location, MSS has no location concept today. |
+| `model` | `TSC TC-300` | **Service** (status snapshot). TSC: `OUT GETSETTING$("SYSTEM","INFORMATION","MODEL")`. Brother: `config.printer.model`. |
+| `flags`, `warnings` | `['head_opened']` → `[['success','Online'],['info','Otevřená hlava']]` | **Service** (see §5). MSS maps them to `Tag` severities and derives the primary tag. |
 | offline duration | `Bez odezvy 14 min` | **Service** sends `lastSeen`; MSS computes duration. |
-| `labels {n,total}` | `812/1500` | **Estimated**: MSS holds `total` (roll capacity), service reports consumption (see §5). |
-| `ribbon {n,total}` | `114/300 m` | **Estimated**, same as labels. TSC only. |
-| `toner {k,c,m,y}` | Konica Minolta C368 | **Not this service** — separate service (SNMP Printer-MIB `prtMarkerSuppliesLevel`), not implemented now. |
-| `history[]` `{t, sn, label, qty}` | `14:32, AKM-772-410, "AKM série, 40×20 mm", 120` | **MSS** — its own printHistory rows. Each MQTT message / confirm is one label, so `qty` is MSS-side grouping of rows. **Service** adds only the failure reason (see §6). |
-| Restart / Tisk actions | buttons | **Service** — requires a new inbound command channel (see §7). |
+| labels left on roll | `812/1500` | **Estimated**: MSS holds `Printer.labelsCapacity` (new column), service reports consumption (see §6). |
+| ribbon left on roll | `114/300 m` | **Estimated**, same as labels, `Printer.ribbonCapacityM`. TSC only. |
+| toner CMYK | Konica Minolta C368 | **Not this service** — separate service (SNMP Printer-MIB `prtMarkerSuppliesLevel`), not implemented now. |
+| `PrintHistory.confirmedAt` | `14:32` | **MSS**, new column. Today only `timestamp` = row creation (send time) exists (§7, §10). |
+| `Label.name`, `Item.serialNumber` | `"AKM série, 40×20 mm"`, `AKM-772-410` | **MSS**, not linked to `PrintHistory` today. Recoverable only by parsing `labelUrl` (`/api/label?label=<id>&itemId=<id>&itemTypeId=<id>`, `BE/src/services/label.service.ts:232`) and joining `label` / item. Needs `PrintHistory.labelId` / `itemId` or a resolver (§10). |
+| `quantity` | `120` | **MSS**, not stored on `PrintHistory` today. `printLabel` inserts `quantity` independent rows with identical `labelUrl` and no job id (`label.service.ts:236-241`). Needs `PrintHistory.printJobId` or `quantity` (§10). |
+| `PrintHistory.note` | `paper_jam` | **Service** via `note` (see §7). |
+| Restart / Tisk actions | buttons | **Service** — requires a new inbound command channel (see §8). |
 
-## 3. Current state of the service (baseline)
+## 4. Current state of the service (baseline)
 
 - `printer_service/printers/tsc.py` `poll_health()` polls `ESC!?` every `health_poll_interval` (default 60 s) but only **logs** changes; nothing leaves the process.
 - Known TSC status bits (`STATUS_BITS`): `head_opened` 0x01, `paper_jam` 0x02, `out_of_paper` 0x04, `out_of_ribbon` 0x08, `pause` 0x10, `printing` 0x20, `other_error` 0x80, plus "unreachable" on `OSError`.
 - Brother QL: status (`errors[]`, `media_type`) is queried only right before a print, over USB. Brother QL printers are USB-only — no network (`tcp://`) Brother printers will be deployed.
-- Outbound data today: only `POST /api/confirmPrint?id=&status=1|2&note=`, one call per label (`printHistoryId`).
-- One service instance = one printer; config has no printer identity.
+- Outbound data today: only `POST /api/confirmPrint?id=&status=1|2&note=`, one call per printHistory row. `note` is `str(e)`.
+- Single-column TSC and Brother confirm right after each label. Multi-column TSC confirms all ids of a composite only after the whole row prints, and jobs wait in the batching window first (`printer_service/worker.py:107-141`).
+- One service instance = one printer; config has no printer identity besides `mqtt.topic`.
 - Inbound: only the print topic is subscribed.
 
-## 4. Status snapshot
+## 5. Status snapshot
 
 ### Transport
 
-MQTT, reusing the existing broker connection (decided).
+MQTT, reusing the existing broker connection (decided). Broker: `mqtts://mqtt.eledio.org:8883` (`BE/README.md:61`).
 
-- Topic `<topic>/status`, **retained**, QoS 1 (`<topic>` = the printer's print topic, `mqtt.topic`).
+- Topic `<topicName>/status`, **retained**, QoS 1 (`<topicName>` = `mqtt.topic` = `Printer.topicName`).
 - Published on every change and at least every `health_poll_interval` as heartbeat.
-- MQTT Last Will on the same topic (or `<topic>/service`) with `serviceOnline: false`, so MSS can tell "service down" apart from "printer unreachable".
+- MQTT Last Will on `<topicName>/status` itself, retained, with `serviceOnline: false` and the other fields of the last snapshot unchanged, so MSS can tell "service down" apart from "printer unreachable". Same pattern as the O2 SIM worker's `simcard/status` (`BE/src/services/simCard.service.ts:116-117`).
+
+### How MSS reads it
+
+The MSS backend runs only as Lambda functions (`BE/serverless.yml:84-115`); it has no long-running process and no MQTT subscriber. MSS reads statuses **on demand**: a new GraphQL resolver connects, subscribes to the printers' status topics, collects the retained messages with a short timeout, disconnects and merges them with the `printer` rows by `topicName`. Precedent: `assertO2WorkerOnline` (`BE/src/services/simCard.service.ts:116-157`, 5 s timeout). The FE polls this resolver while the view is open; each load pays the retained-read latency.
 
 ### Payload
 
 ```json
 {
-  "printerId": "printers/tsc-a1",
+  "topicName": "printers/tsc-a1",
   "ts": "2026-10-17T14:32:05Z",
   "serviceOnline": true,
   "serviceVersion": "1.4.0",
@@ -88,101 +119,155 @@ MQTT, reusing the existing broker connection (decided).
 
 | Field | Meaning / source |
 |---|---|
+| `topicName` | `mqtt.topic` = `Printer.topicName` |
 | `reachable` / `lastSeen` | last successful status query |
 | `model`, `serial`, `firmware` | TSC `OUT GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried at startup; Brother from config |
 | `statusCode` | raw `ESC!?` byte (TSC) |
-| `flags` | decoded error/state bits; Brother: normalized `errors[]` strings |
+| `flags` | decoded error/state bits; Brother: normalized keys, see Brother mapping below |
 | `warnings` | TSC `ESC!S` status byte #2: paper low (`A`), ribbon low (`B`) — firmware A2.08 EZD+ only |
 | `since` | time the current status first appeared |
 | `counters.labelsTotal` | TSC `OUT GETSETTING$("RECORD","LABEL COUNTER")` (lifetime) |
 | `counters.mileageM` | TSC `~!@` / `OUT GETSETTING$("RECORD","MILAGE")` (lifetime) |
-| `counters.labelsPrinted`, `counters.ribbonMm` | service-side monotonic counters, see §5 |
-| `lastMediaChange` | last suspected roll change: time, cause, and service counters at that moment, see §5 |
+| `counters.labelsPrinted`, `counters.ribbonMm` | service-side monotonic counters, see §6 |
+| `lastMediaChange` | last suspected roll change: time, cause, and service counters at that moment, see §6 |
 | `lastMedia` | TSPL `SIZE`/`GAP` of the last printed job |
 
 ### Severity mapping
 
-Flags combine (e.g. `0x0B` = ribbon + jam + head open), so the service sends all flags; MSS picks the worst as the primary tag and lists the rest as secondary lines.
+Flags combine (e.g. `0x0B` = ribbon + jam + head open), so the service sends all flags; MSS picks the worst as the primary tag and lists the rest as secondary lines. Severities are PrimeReact `Tag` values. Order, worst first: `danger` > `warning` > `info` > `success`; offline (`secondary`) replaces everything else.
 
 | Source | Severity | Suggested text |
 |---|---|---|
-| `0x00` normal, `0x20` printing | ok | Online |
-| `0x01` head_opened | info | Otevřená hlava |
-| `0x10` pause | info | Pozastaveno |
-| `ESC!S` paper low / ribbon low | warn | Docházejí štítky / páska |
-| `0x04` out_of_paper, `0x08` out_of_ribbon | danger | Došlé štítky / páska (printing stopped) |
-| `0x02` paper_jam, `0x80` other_error | danger | Zaseknutý papír / Chyba |
-| no reply | offline | Offline + "Bez odezvy N min" from `lastSeen` |
-| Brother `errors[]` ("Cover open", "No media", …) | warn / danger | mapping table per string |
+| `0x00` normal, `0x20` printing | `success` | Online |
+| `0x01` head_opened | `info` | Otevřená hlava |
+| `0x10` pause | `info` | Pozastaveno |
+| `ESC!S` paper low / ribbon low | `warning` | Docházejí štítky / páska |
+| `0x04` out_of_paper, `0x08` out_of_ribbon | `danger` | Došlé štítky / páska (printing stopped) |
+| `0x02` paper_jam, `0x80` other_error | `danger` | Zaseknutý papír / Chyba |
+| no reply (`reachable: false`) | `secondary` | Offline + "Bez odezvy N min" from `lastSeen` |
+| `serviceOnline: false` | `secondary` | Služba neběží + "Bez odezvy N min" from `ts` |
 
-## 5. Consumables
+### Brother mapping
+
+The service normalizes `brother_ql` `errors[]` strings (`brother_ql/reader.py`, `RESP_ERROR_INFORMATION_1_DEF` / `_2_DEF`) to flag keys, so MSS maps keys, not library strings:
+
+| `brother_ql` string | Flag key | Severity | Suggested text |
+|---|---|---|---|
+| `No media when printing` | `out_of_paper` | `danger` | Došlé štítky |
+| `End of media (die-cut size only)` | `out_of_paper` | `danger` | Došlé štítky |
+| `Media cannot be fed (also when the media end is detected)` | `out_of_paper` | `danger` | Došlé štítky |
+| `Replace media error` | `replace_media` | `danger` | Vyměňte štítky |
+| `Tape cutter jam` | `cutter_jam` | `danger` | Zaseknutý nůž |
+| `Cover opened while printing (Except QL-500)` | `head_opened` | `warning` | Otevřený kryt |
+| `Printer turned off` | — (`reachable: false`) | `secondary` | Offline |
+| `Transmission / Communication error`, `Expansion buffer full error`, `Communication buffer full error (not used)` | `communication_error` | `danger` | Chyba komunikace |
+| `Main unit in use (QL-560/650TD/1050)` | `busy` | `info` | Zaneprázdněna |
+| `Fan doesn't work (QL-1050/1060N)`, `System error`, others | `other_error` | `danger` | Chyba |
+
+## 6. Consumables
 
 Neither TSC nor Brother QL reports remaining labels or ribbon length. TSC reports only out / low (binary). The view's `n/total` is therefore an estimate:
 
-- **MSS** stores roll capacity per printer: labels (pcs) and ribbon (m), entered when a roll is loaded.
+- **MSS** stores roll capacity per printer: `Printer.labelsCapacity` (pcs) and `Printer.ribbonCapacityM`, entered when a roll is loaded. New columns (§10), edited on the existing `/printer` page.
 - **Service** keeps persistent monotonic counters (never reset):
   - `labelsPrinted` += 1 per printed label. A multi-column print counts `cols` labels per row, including padding duplicates (the batch is padded to `n_cols` and those labels are physically printed).
   - `ribbonMm` += (label height + gap) mm per printed **row**, not per label — a 6-up row uses ribbon once (TSC only).
   - Counters must survive service restart (persist to a small state file).
 - **Roll change detection**: when `head_opened` → closed (`cause: "head_closed"`), `out_of_paper` clears (`"paper_restored"`) or `out_of_ribbon` clears (`"ribbon_restored"`), the service overwrites `lastMediaChange` in the status snapshot with the time, cause and current counter values, and persists it with the counters. No separate event stream — MSS does not have to listen to anything beyond the retained status.
-- **MSS** remembers the `lastMediaChange.ts` it has already handled. When the snapshot shows a newer one, MSS reacts — automatically, or by asking the user in the view to confirm the roll change (and its capacity). On confirmation MSS stores `lastMediaChange.counters` as the baseline for that roll.
+- **MSS** stores the `lastMediaChange.ts` it has already handled (new column, §10). When the snapshot shows a newer one, the view asks the user to confirm the roll change (and its capacity). On confirmation MSS stores `lastMediaChange.counters` as the baseline for that roll in `Printer.labelsBaseline` / `ribbonBaselineMm` (new columns, §10). MSS has no background reader, so nothing happens automatically while the view is closed; the latest detection waits in the retained status.
 - MSS computes `n = total − (counters.now − baseline)`, separately for labels and ribbon.
-- Only the latest detection is kept. If several happen before MSS reads the status, the latest wins — which is the one that matters for the current roll. A head open without an actual roll change only produces a detection MSS/user can ignore; baseline stays as is.
+- Only the latest detection is kept. If several happen before MSS reads the status, the latest wins — which is the one that matters for the current roll. A head open without an actual roll change only produces a detection the user can dismiss; baseline stays as is.
 - Lifetime counters (`labelsTotal`, `mileageM`) allow cross-checking the service's counters.
 
-## 6. Print history
+## 7. Print history
 
-MSS creates the printHistory row and publishes the job, so it already knows the id, URL, label size, printer (it picked the topic), label description and serial number. The existing confirm is sent per label right after it prints (no queueing or retry), so MSS's receive time is the print time.
+MSS creates the `printHistory` row (`printerId, userId, labelUrl, width, height`, state `Created`) before it publishes the job (`BE/src/services/label.service.ts:194-213`, QoS 0, not retained). It does **not** link `Label.name`, `Item.serialNumber`, `quantity` or `confirmedAt` to the row — those need MSS changes (§3, §10).
 
-The failure reason travels in the `note` param of the existing call — **MSS side done**, no new param or status codes:
+### Print time
+
+`printHistory.timestamp` is set at row creation (send time, `BE/src/db/schema.ts:401`) and the confirm does not update it (`updatePrintHistoryState` sets only `state` and `note`, `BE/src/services/printer.service.ts:61-66`). MSS adds `confirmedAt`, set in `updatePrintHistoryState`. Its value is the time of the confirm call: for single-column jobs right after the label printed; for multi-column jobs after the whole row printed.
+
+Rows a lost QoS-0 job leaves in state `Created` forever can be shown as "neodesláno / bez potvrzení".
+
+### Failure reason
+
+The failure reason travels in the `note` param of the existing call — **MSS side done** (`BE/src/index.ts:155,164-172`), no new param or status codes:
 
 ```
-POST /api/confirmPrint?id=266&status=2&note=paper+jam
+POST /api/confirmPrint?id=266&status=2&note=paper_jam
 ```
 
-**Printer side — to do:** today `note` is the raw exception text (`str(e)`), e.g. `post_print: paper_jam` or `no response to status query`. Replace it with a normalized, human-readable reason MSS can show (and group by) as is:
+**Printer side — to do:** today `note` is the raw exception text (`str(e)`), e.g. `post_print: paper_jam` or `no response to status query`. Replace it with a normalized reason key; MSS translates it to Czech for display and groups by it. The FE today prints `note` raw after "Chyba " (`FE/src/pages/print-history/PrintHistory.tsx:88`), so it needs a key → text map (unknown keys shown as is):
 
-| `note` | Source |
-|---|---|
-| `head opened`, `paper jam`, `out of paper`, `out of ribbon`, `paused`, `printer error` | `tsc.STATUS_BITS` of `PrinterStatusError` (several bits → comma-joined, worst first) |
-| `printer unreachable` | TSC socket `OSError` / no status reply |
-| `image fetch failed` | image download / conversion failed |
-| `unsupported label size WxH` | no TSC / Brother command for the dimensions |
-| Brother `errors[]` strings | `BrotherStatusError`, joined |
+| `note` | Source | Suggested text |
+|---|---|---|
+| `head_opened`, `paper_jam`, `out_of_paper`, `out_of_ribbon`, `pause`, `other_error` | `tsc.STATUS_BITS` of `PrinterStatusError` (several → comma-joined, worst first) | as in §5 |
+| `unreachable` | TSC socket `OSError` / no status reply | Tiskárna nedostupná |
+| `image_fetch_failed` | image download / conversion failed | Nepodařilo se stáhnout štítek |
+| `unsupported_size:WxH` | no TSC / Brother command for the dimensions | Nepodporovaný rozměr WxH |
+| Brother flag keys | `BrotherStatusError`, mapped as in §5, joined | as in §5 |
 
-Raw exception detail stays in the service log. `status` stays 1 / 2; `worker.TSC_FAILURE_STATUS` (planned per-reason status codes) is dropped.
+Keys reuse the `flags` names from the status snapshot, so one map in MSS covers both. Raw exception detail stays in the service log. `status` stays 1 / 2; `worker.TSC_FAILURE_STATUS` (planned per-reason status codes) is dropped.
 
-## 7. Commands (Restart, Tisk)
+## 8. Commands (Restart, Tisk)
 
-Service subscribes to `<topic>/cmd`, replies on `<topic>/cmd/ack`.
+Service subscribes to `<topicName>/cmd`, replies on `<topicName>/result`. Field names follow the O2 SIM worker (`simcard/cmd` / `simcard/result`, `BE/src/services/simCard.service.ts:86-96,165-175`) so MSS can reuse its request/response code:
 
 ```json
-{ "requestId": "b1f…", "cmd": "restart" }
-{ "requestId": "b1f…", "ok": true, "error": null, "ts": "…" }
+{ "request_id": "b1f…", "cmd": "restart" }
+{ "request_id": "b1f…", "status": "received", "ts": "…" }
+{ "request_id": "b1f…", "status": "ok", "error": null, "ts": "…" }
 ```
+
+`status`: `received` right after the command is accepted, then `ok` or `error` (with `error` text). MSS waits in the GraphQL resolver (Lambda) like the O2 flow (up to 25 s, `simCard.service.ts:81,186-230`); `received` without a final result within the timeout is shown as "odesláno, výsledek neznámý". No `received` within 5 s = service not running.
 
 | `cmd` | Behaviour |
 |---|---|
-| `restart` | TSC: `ESC!C` (restart without AUTO.BAS). Avoid `ESC!R` — it deletes files downloaded to printer memory. Brother: USB reset. Optional `target: "service"` restarts the service process. |
-| `test_print` | prints a service-defined test label (printer id + timestamp), so it exercises the same path as real jobs. TSC `SELFTEST` would skip the service and the label size config. |
+| `restart` | TSC: `ESC!C` (restart without AUTO.BAS). Avoid `ESC!R` — it deletes files downloaded to printer memory. Brother: USB reset. Optional `target: "service"` restarts the service process (result `received` only). |
+| `test_print` | prints a service-defined test label (printer name/topic + timestamp), so it exercises the same path as real jobs. TSC `SELFTEST` would skip the service and the label size config. Creates no `printHistory` row and sends no confirm. |
 | `refresh_status` | immediate status poll + publish |
 
-Commands must be authenticated by the broker ACL — only MSS may publish to `cmd`.
+Commands must be authenticated by the broker ACL — only the MSS MQTT user (`MQTT_USERNAME`) may publish to `+/cmd`. MSS gates the buttons by a privilege (§10).
 
-## 8. Config changes
+## 9. Config changes
 
-None. The print topic (`mqtt.topic`) already identifies the printer: one service instance = one printer = one print topic, and MSS already knows which topic belongs to which printer because it publishes jobs there. `printerId` in payloads is that topic, and all new topics are derived from it: `<topic>/status`, `<topic>/cmd`, `<topic>/cmd/ack`.
+None in the service. The print topic (`mqtt.topic`) identifies the printer: one service instance = one printer = one print topic = one `Printer.topicName`. `topicName` in payloads is that topic, and all new topics are derived from it: `<topicName>/status`, `<topicName>/cmd`, `<topicName>/result`.
 
-Subtopics don't collide with print jobs: the service subscribes to `<topic>` exactly, which does not match `<topic>/cmd` — `cmd` gets its own subscription.
+Subtopics don't collide with print jobs: the service subscribes to `<topicName>` exactly, which does not match `<topicName>/cmd` — `cmd` gets its own subscription.
 
-Recommended naming: print topics under a common prefix, e.g. `printers/tsc-a1`, so MSS can subscribe to all statuses with `printers/+/status`. With flat topics (e.g. `print`) MSS has to subscribe per printer.
+Requirements on `topicName` (MSS enforces none today: `text NOT NULL`, no unique, FE validates only `min(2)`):
 
-## 9. Decisions
+- **Unique** — otherwise status → printer mapping is ambiguous and two services would consume the same jobs.
+- Under a common prefix, e.g. `printers/tsc-a1`, so MSS can read all statuses with one `printers/+/status` subscription. With flat topics (e.g. `print`) MSS has to subscribe per printer.
 
-1. Transport: MQTT topics (no REST endpoints).
+When MSS deletes a printer (`printHistory` cascades), it publishes an empty retained message to `<topicName>/status` to clear it from the broker.
+
+## 10. Required MSS changes
+
+Not part of this service, listed so the data in §3–§8 can be used.
+
+| Area | Change |
+|---|---|
+| `printer` table, `Printer` type, `PrinterUpdate` | `hall`, `area`; `labelsCapacity` (pcs), `ribbonCapacityM`; `mediaChangeHandledAt`; `labelsBaseline`, `ribbonBaselineMm`; unique constraint on `topicName` |
+| `printHistory` table, `PrintHistory` type | `confirmedAt` (set in `updatePrintHistoryState`); `labelId`, `itemId` (or a resolver parsing `labelUrl`); `printJobId` or `quantity` for grouping copies of one `printLabel` call |
+| GraphQL | resolver reading retained `<topicName>/status` for all printers (§5); mutation confirming a roll change (§6); mutations `restartPrinter`, `testPrint`, `refreshPrinterStatus` with the cmd/result wait (§8) |
+| Privileges | privilege for Restart / Tisk (today `/printer` needs `masterDataUpdate`; no printer-operation privilege exists) |
+| FE | severity → `Tag` mapping (§5), `note` / flag key → Czech text map (§7), roll-change confirmation, extended `/printer` page |
+| Printer deletion | clear retained `<topicName>/status` (§9) |
+
+## 11. Decisions
+
+1. Transport: MQTT topics (no REST endpoints). MSS reads retained statuses on demand (no persistent subscriber).
 2. Toner / office printers: separate service, not implemented now.
 3. Brother QL: USB only, no network Brother printers — no "unknown" status state needed.
+4. Last Will on `<topicName>/status` itself.
+5. `note` and `flags` are English keys; MSS translates.
+6. Naming follows MSS: `topicName`, `PrintHistory`, `PrintState`, `Tag` severities; commands follow the O2 SIM worker (`<topicName>/result`, `request_id`, `status: received|ok|error`).
 
 ### Open
 
 1. Accept estimated consumables (exact remaining counts are not available from TSC / Brother QL).
+2. Should a test print appear in print history (would need MSS to create the row, i.e. trigger it through `printLabel` instead of `cmd`)?
+3. Which privilege gates Restart / Tisk.
+4. Label description / serial number: new `printHistory` columns vs. parsing `labelUrl`.
+5. Unverified: broker ACL for the MSS MQTT user (subscribe `+/status`, publish `+/cmd`) and current production `topicName` values (prefix, uniqueness).
