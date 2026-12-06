@@ -8,7 +8,7 @@ from pathlib import Path
 
 import paho.mqtt.client as mqtt_client
 
-from printer_service import mqtt, runtime, status, test_preview, worker
+from printer_service import consumables, mqtt, runtime, status, test_preview, worker
 from printer_service.config import AppConfig, get_config
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s %(message)s'
@@ -45,6 +45,7 @@ if __name__ == "__main__":
     if config:
         _configure_file_logging(config)
         runtime.config = config
+        consumables.load()
 
         worker_thread = threading.Thread(target=worker.print_worker, daemon=True)
         worker_thread.start()

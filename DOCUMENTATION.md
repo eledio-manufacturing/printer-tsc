@@ -205,6 +205,18 @@ Implements spec `doc/MSS_PRINTER_VIEW_DATA.md` §5. MSS reads the printer state 
 - **Probe**: TSC — `ESC!?` status byte → `statusCode` / `flags` (worst first, includes `pause` / `printing`), `ESC!S` → `warnings`, `LABEL COUNTER` / `~!@` → `counters.labelsTotal` / `mileageM`; model / serial / firmware via `GETSETTING$` once, the first time the printer answers. A query the printer never answers (old firmware) is not retried. Brother — `brother.query_flags` over USB (reset + one retry on the flaky query), `errors[]` mapped to flag keys; "Printer turned off" or no device → `reachable: false`. Model comes from config.
 - **No interference with printing**: all printer I/O (worker prints, probes, commands) is serialized by `printers.device_lock`. The heartbeat probe never waits for the lock: if a print is in progress it republishes the last known state.
 - `since` changes whenever `reachable` / `flags` / `warnings` change; status changes are logged.
+- `counters.labelsPrinted` / `ribbonMm`, `lastMediaChange`, `lastMedia` come from `consumables.py` (below).
+
+## Consumable counters (`printer_service/consumables.py`)
+
+Implements spec §6. Neither printer reports remaining labels / ribbon, so the service keeps monotonic counters (never reset) and MSS estimates `n = capacity − (counters − baseline)`:
+
+- `labelsPrinted` += 1 per physically printed label (TSC and Brother). A multi-column row counts `cols` labels, padding duplicates included.
+- `ribbonMm` += label height + gap (from the TSPL `SIZE` / `GAP` of the job) per printed **row** (TSC only). Kept as float, published rounded.
+- Only labels that actually printed count (per-label `on_printed` callback, multi-column after the row succeeded); `TEST_MODE` counts nothing.
+- `lastMedia` = `{widthMm, heightMm, gapMm}` of the last printed TSC job.
+- **Roll-change detection** (in `status.update`): when a reachable reading no longer has a flag the previous reachable reading had — `out_of_ribbon` → `ribbon_restored`, `out_of_paper` → `paper_restored`, `head_opened` → `head_closed` (most specific wins) — `lastMediaChange = {ts, cause, counters}` is overwritten. Only transitions seen by a probe count (a head open/close between two heartbeats is missed).
+- **State file**: `config/state.json` (relative to the working directory, next to `config/config.yaml`; gitignored). Written atomically (tmp + `os.replace`) after every change, loaded at startup. Deleting it restarts the counters at 0, which invalidates the roll baselines stored in MSS.
 
 ## Test mode
 

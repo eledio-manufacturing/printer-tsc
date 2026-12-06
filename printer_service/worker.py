@@ -5,7 +5,7 @@ from urllib.parse import quote_plus
 
 import requests
 
-from printer_service import imaging, runtime, status, test_preview
+from printer_service import consumables, imaging, runtime, status, test_preview
 from printer_service.config import BrotherQlPrinterConfig
 from printer_service.printers import UnsupportedSizeError, brother, device_lock, tsc
 
@@ -80,6 +80,7 @@ def _print_batch(batch: list) -> None:
         def _on_printed(i: int) -> None:
             nonlocal confirmed
             logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
+            consumables.add_printed(1)
             confirm_all([print_ids[i]], status=1)
             confirmed = i + 1
 
@@ -95,10 +96,14 @@ def _print_batch(batch: list) -> None:
             confirm_all(print_ids[confirmed:], status=2, note=failure_note(e))
     else:
         confirmed = 0
+        cmd_prefix = tsc.select_print_command(job['msg_rx'])
+        media = tsc.media_of_command(cmd_prefix) if cmd_prefix else None
 
         def _on_printed(i: int) -> None:
             nonlocal confirmed
             logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
+            # Single-column: one label per row -> ribbon advances label height + gap.
+            consumables.add_printed(1, media['heightMm'] + media['gapMm'], media)
             confirm_all([print_ids[i]], status=1)
             confirmed = i + 1
 
@@ -143,6 +148,9 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
 
         with device_lock:
             tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
+        # Every column is printed, padding duplicates included; the row uses ribbon once.
+        media = tsc.media_of(mc_cfg['tspl_size'], mc_cfg['tspl_gap'])
+        consumables.add_printed(len(jobs), media['heightMm'] + media['gapMm'], media)
         logger.info("Multi-column print OK: %d labels, print_ids=%s", len(print_ids), print_ids)
         confirm_all(print_ids, status=1)
     except Exception as e:

@@ -16,7 +16,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
-from printer_service import runtime
+from printer_service import consumables, runtime
 from printer_service.config import AppConfig, BrotherQlPrinterConfig
 from printer_service.printers import brother, device_lock, tsc
 
@@ -45,6 +45,7 @@ _refresh = threading.Event()
 _client = None
 _topic: str | None = None
 _snapshot: dict = {}
+_last_flags: list[str] | None = None  # flags of the last reachable reading, for roll-change detection
 
 # TSC capability memory: queries that never answered aren't retried on every
 # probe (each costs a socket timeout while holding device_lock).
@@ -75,20 +76,24 @@ def initial_snapshot(cfg: AppConfig) -> dict:
         "flags": [],
         "warnings": [],
         "since": now_iso(),
-        "counters": {"labelsTotal": None, "mileageM": None},
+        "counters": {"labelsTotal": None, "mileageM": None, "labelsPrinted": 0, "ribbonMm": 0},
         "lastMediaChange": None,
         "lastMedia": None,
     }
 
 
 def build_payload(snapshot: dict, online: bool, ts: str) -> bytes:
-    """§5 payload, keys in spec order."""
+    """§5 payload, keys in spec order; service counters / media from consumables."""
+    service = consumables.snapshot_fields()
     payload = {
         "topicName": snapshot["topicName"],
         "ts": ts,
         "serviceOnline": online,
         **{k: v for k, v in snapshot.items() if k != "topicName"},
     }
+    payload["counters"] = {**snapshot["counters"], **service["counters"]}
+    payload["lastMediaChange"] = service["lastMediaChange"]
+    payload["lastMedia"] = service["lastMedia"]
     return json.dumps(payload).encode()
 
 
@@ -109,8 +114,18 @@ def snapshot() -> dict:
 
 
 def update(fields: dict) -> None:
-    """Merge probe results into the snapshot; bump `since` when the status changes."""
+    """Merge probe results into the snapshot; bump `since` when the status changes.
+
+    A reachable reading whose flags cleared head_opened / out_of_paper /
+    out_of_ribbon (vs the last reachable reading) records a roll change.
+    """
+    global _last_flags
     with _lock:
+        if fields.get("reachable"):
+            cause = consumables.media_change_cause(_last_flags, fields["flags"])
+            _last_flags = fields["flags"]
+            if cause:
+                consumables.record_media_change(cause)
         before = (_snapshot.get("reachable"), _snapshot.get("flags"), _snapshot.get("warnings"))
         for key, value in fields.items():
             if key == "counters":

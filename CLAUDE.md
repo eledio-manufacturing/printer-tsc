@@ -21,6 +21,7 @@ No tests, no linter configured.
 - `worker.py` — print queue, batching/multi-column windows, dispatch to printer backend
 - `imaging.py` — image fetch + PCX/bitmap conversion, multi-column compositing
 - `status.py` — retained status snapshot on `<topic>/status` + Last Will, status thread `poll_health()` (probe + publish)
+- `consumables.py` — persistent `labelsPrinted` / `ribbonMm` counters + roll-change detection, state in `config/state.json` (gitignored)
 - `cache.py` — TTL image cache
 - `printers/__init__.py` — `device_lock` (serializes all printer I/O across worker, status thread, commands), `UnsupportedSizeError`
 - `printers/tsc.py` — TSPL label-size table + `select_print_command()`, status queries (`ESC!?`, `ESC!S`, `GETSETTING$`, `~!@`)

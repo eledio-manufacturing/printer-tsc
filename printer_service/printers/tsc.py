@@ -1,4 +1,5 @@
 import logging
+import re
 import socket
 import time
 
@@ -117,6 +118,25 @@ def select_print_command(data):
         elif _width == 528 and _height == 340:
             msg = "DENSITY 13\r\nSPEED 1\r\nSIZE 45 mm,30 mm\r\nGAP 3 mm,0\r\nCLS\r\nBITMAP 2,30,66,340,0,"
     return msg
+
+
+def _mm(value: str) -> float | int:
+    num = float(value)
+    return int(num) if num.is_integer() else num
+
+
+def media_of(size: str, gap: str) -> dict:
+    """TSPL SIZE / GAP arguments ("50 mm,25 mm", "3 mm,0") -> lastMedia dict in mm."""
+    width, height = (re.match(r"\s*([\d.]+)", part).group(1) for part in size.split(","))
+    gap_mm = re.match(r"\s*([\d.]+)", gap).group(1)
+    return {"widthMm": _mm(width), "heightMm": _mm(height), "gapMm": _mm(gap_mm)}
+
+
+def media_of_command(cmd_prefix: str) -> dict:
+    """lastMedia dict from a select_print_command() prefix."""
+    size = re.search(r"SIZE ([^\r\n]+)", cmd_prefix).group(1)
+    gap = re.search(r"GAP ([^\r\n]+)", cmd_prefix).group(1)
+    return media_of(size, gap)
 
 
 def describe_status(code: int) -> str:
