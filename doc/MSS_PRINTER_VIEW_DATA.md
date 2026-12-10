@@ -201,18 +201,20 @@ sequenceDiagram
 | `topicName` | `mqtt.topic` = `Printer.topicName` |
 | `ts` | time of this snapshot (heartbeat). When `/service` says `serviceOnline: false`, the offline duration counts from here |
 | `serviceVersion` | service version (also in `/service`) |
-| `reachable` / `lastSeen` | result / time of the last successful status query. `lastSeen` is `null` until the printer answered once since the service started |
+| `reachable` / `lastSeen` | result / time of the last successful status query. `lastSeen` survives a service restart (state file): after a restart the snapshot is `reachable: false` with the last known `lastSeen` until the printer answers. The saved value may be up to 10 min older than the real one (after a crash or power loss while the printer was reachable; see persistence below). `null` only if the printer was never seen |
 | `type` | `tsc` or `brother_ql` (config) |
-| `model`, `serial`, `firmware` | TSC `OUT "";GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried once. A key the printer doesn't answer is `null` and not asked again until restart (TC300 fw 2.13 on `tsc_03`: no serial). Brother: `model` from config, `serial` / `firmware` / `statusCode` `null` |
+| `model`, `serial`, `firmware` | TSC `OUT "";GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried the first time the printer answers after a service start; until then the last known values from the state file. A key the printer doesn't answer is `null` and not asked again until restart (TC300 fw 2.13 on `tsc_03`: no serial). Brother: `model` from config, `serial` / `firmware` / `statusCode` `null` |
 | `statusCode` | raw `ESC!?` byte (TSC) |
 | `flags` | decoded error/state keys, worst first; Brother: normalized keys, see Brother mapping below |
 | `warnings` | TSC `ESC!S` status byte #2: `paper_low`, `ribbon_low` |
 | `since` | time the current `reachable` + `flags` combination first appeared |
-| `counters.labelsTotal` | TSC `OUT "";GETSETTING$("SYSTEM","RECORD","LABEL COUNTER")` (lifetime) |
-| `counters.mileageM` | TSC `~!@` (lifetime, integer part). Unit not stated in the TSPL manual; `tsc_03` reports 60 at 1552 labels, consistent with metres — confirm on a known roll |
+| `counters.labelsTotal` | TSC `OUT "";GETSETTING$("SYSTEM","RECORD","LABEL COUNTER")` (lifetime). Last known value while the printer doesn't answer, also across a service restart |
+| `counters.mileageM` | TSC `~!@` (lifetime, integer part). Unit not stated in the TSPL manual; `tsc_03` reports 60 at 1552 labels, consistent with metres — confirm on a known roll. Last known value while the printer doesn't answer, also across a service restart |
 | `counters.labelsPrinted`, `counters.ribbonMm` | service-side monotonic counters, see §6 |
 | `lastMediaChange` | last suspected roll change: time, cause and service counters at that moment, see §6 |
 | `lastMedia` | TSPL `SIZE`/`GAP` of the last printed job (TSC) |
+
+Persistence of the printer facts: `lastSeen`, `counters.labelsTotal` / `mileageM` and (TSC) `model` / `serial` / `firmware` are kept in the service state file (`config/state.json`, key `lastPrinter`). A reachable probe writes the file only when a fact other than `lastSeen` changed or the saved `lastSeen` is 10 min old; the printer becoming unreachable writes the exact `lastSeen`. This spares the SD card a write per heartbeat.
 
 Brother values are listed in §4. `serviceOnline` is not part of the status payload; its single source is `<topicName>/service`:
 
@@ -790,10 +792,11 @@ The FE derives the primary tag per printer, first matching rule wins:
 | 1 | `service == null && snapshot == null` | `secondary` | Neznámý stav | — |
 | 2 | `service.online == false` | `secondary` | Služba neběží | `snapshot.ts`, else `service.ts`, else none |
 | 3 | `snapshot == null`, or `now − snapshot.ts > 5 min` | `secondary` | Stav neznámý | `snapshot.ts` if set |
-| 4 | `snapshot.reachable == false` | `secondary` | Offline | `snapshot.lastSeen`, else `snapshot.since` |
+| 4 | `snapshot.reachable == false` | `secondary` | Offline | `snapshot.lastSeen` (persisted by the service, survives its restarts); `null` only if the printer was never seen → "Nikdy neodpověděla" |
 | 5 | any `flags` / `warnings` | worst severity of all keys (§10.6) | text of the worst key | — |
 | 6 | otherwise | `success` | Online | — |
 
+- Rule 4: after a service restart while the printer is off, `lastSeen` is the persisted value, up to 10 min older than the real last answer (§5).
 - Rule 3 catches a service that is connected but no longer publishes (hung status thread, heartbeat disabled); 5 min = 5 heartbeats at the 60 s default.
 - Secondary lines: the remaining flags and warnings with their texts; with rules 2–4 the last known flags are not shown (they may be stale).
 - Order, worst first: `danger` > `warning` > `info` > `success`; `secondary` (rules 1–4) replaces everything else.
