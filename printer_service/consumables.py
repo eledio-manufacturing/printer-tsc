@@ -10,7 +10,9 @@ monotonic counters that MSS turns into an estimate against the roll capacity:
 Both survive restarts in a small JSON state file (`STATE_PATH`,
 `config/state.json` next to `config/config.yaml`). It
 also keeps the last detected roll change and the last printed media, both
-published in the status snapshot.
+published in the status snapshot, and the last known printer facts
+(`lastPrinter`: lastSeen, lifetime counters, identity), so a snapshot after a
+restart with the printer off still says when it was last seen.
 """
 import json
 import logging
@@ -32,9 +34,25 @@ MEDIA_CHANGE_CAUSES = [
     ("head_opened", "head_closed"),
 ]
 
+# lastSeen changes on every reachable probe; persisting it that often would
+# write the SD card every heartbeat. It is written when another printer fact
+# changes, when the saved value is this old, and when the printer becomes
+# unreachable, so the saved lastSeen lags the real one by at most this.
+LAST_SEEN_PERSIST_INTERVAL = 600.0  # s
+
+PRINTER_FACTS = ("lastSeen", "labelsTotal", "mileageM", "model", "serial", "firmware")
+
+
+def _default_state() -> dict:
+    # lastJobSize: [width, height] px of the last printed job, the label size test_print uses.
+    # lastPrinter: last known printer facts, see PRINTER_FACTS.
+    return {"labelsPrinted": 0, "ribbonMm": 0.0, "lastMediaChange": None, "lastMedia": None, "lastJobSize": None,
+            "lastPrinter": dict.fromkeys(PRINTER_FACTS)}
+
+
 _lock = threading.Lock()
-# lastJobSize: [width, height] px of the last printed job, the label size test_print uses.
-_state: dict = {"labelsPrinted": 0, "ribbonMm": 0.0, "lastMediaChange": None, "lastMedia": None, "lastJobSize": None}
+_state: dict = _default_state()
+_saved_last_seen: str | None = None  # lastPrinter.lastSeen as last written to STATE_PATH
 
 
 def _now_iso() -> str:
@@ -42,6 +60,7 @@ def _now_iso() -> str:
 
 
 def load() -> None:
+    global _saved_last_seen
     try:
         with open(STATE_PATH) as f:
             loaded = json.load(f)
@@ -57,11 +76,15 @@ def load() -> None:
         for key in _state:
             if key in loaded:
                 _state[key] = loaded[key]
+        # Older state files have no lastPrinter, or one without some keys.
+        _state["lastPrinter"] = {**dict.fromkeys(PRINTER_FACTS), **(_state.get("lastPrinter") or {})}
+        _saved_last_seen = _state["lastPrinter"]["lastSeen"]
     logger.info("Consumables state loaded: labelsPrinted=%s ribbonMm=%s", _state["labelsPrinted"], _state["ribbonMm"])
 
 
 def _save() -> None:
     """Write atomically (tmp + rename) so a crash never leaves a half-written file. Caller holds _lock."""
+    global _saved_last_seen
     try:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = STATE_PATH.with_name(STATE_PATH.name + ".tmp")
@@ -70,6 +93,7 @@ def _save() -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, STATE_PATH)
+        _saved_last_seen = (_state.get("lastPrinter") or {}).get("lastSeen")
     except OSError as e:
         logger.error("Failed to persist consumables state to %s: %s", STATE_PATH, e)
 
@@ -83,6 +107,41 @@ def add_printed(labels: int, job_size: tuple[int, int], ribbon_mm: float = 0.0, 
         if media is not None:
             _state["lastMedia"] = media
         _save()
+
+
+def printer_facts() -> dict:
+    """Last known printer facts (PRINTER_FACTS), None where never known."""
+    with _lock:
+        return {**dict.fromkeys(PRINTER_FACTS), **(_state.get("lastPrinter") or {})}
+
+
+def _age_s(earlier: str | None, later: str) -> float:
+    if earlier is None:
+        return float("inf")
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    return (datetime.strptime(later, fmt) - datetime.strptime(earlier, fmt)).total_seconds()
+
+
+def record_printer_facts(facts: dict) -> None:
+    """Remember the facts of a successful probe; persist per LAST_SEEN_PERSIST_INTERVAL."""
+    with _lock:
+        current = {**dict.fromkeys(PRINTER_FACTS), **(_state.get("lastPrinter") or {})}
+        new = {**current, **{k: facts[k] for k in PRINTER_FACTS if k in facts}}
+        _state["lastPrinter"] = new
+        others_changed = any(new[k] != current[k] for k in PRINTER_FACTS if k != "lastSeen")
+        if new["lastSeen"] is None:
+            stale = False
+        else:
+            stale = _age_s(_saved_last_seen, new["lastSeen"]) >= LAST_SEEN_PERSIST_INTERVAL
+        if others_changed or stale:
+            _save()
+
+
+def flush_last_seen() -> None:
+    """Printer became unreachable: persist its exact lastSeen if not saved yet."""
+    with _lock:
+        if (_state.get("lastPrinter") or {}).get("lastSeen") != _saved_last_seen:
+            _save()
 
 
 def last_job_size() -> tuple[int, int] | None:

@@ -54,6 +54,7 @@ _topic: str | None = None
 _service_topic: str | None = None
 _snapshot: dict = {}
 _last_flags: list[str] | None = None  # flags of the last reachable reading, for roll-change detection
+_probed = False  # a probe result was merged since startup (logs an unreachable printer at startup)
 
 # TSC capability memory: queries that never answered aren't retried on every
 # probe (each costs a socket timeout while holding device_lock).
@@ -84,21 +85,24 @@ def service_payload(topic_name: str, online: bool, ts: str | None = None) -> byt
 
 
 def initial_snapshot(cfg: AppConfig) -> dict:
+    """Unreachable until the first probe answers, with the last known printer facts from the state file."""
     is_brother = isinstance(cfg.printer, BrotherQlPrinterConfig)
+    known = consumables.printer_facts()
     return {
         "topicName": cfg.mqtt.topic,
         "serviceVersion": SERVICE_VERSION,
         "reachable": False,
-        "lastSeen": None,
+        "lastSeen": known["lastSeen"],
         "type": cfg.printer.type,
-        "model": cfg.printer.model if is_brother else None,
-        "serial": None,
-        "firmware": None,
+        "model": cfg.printer.model if is_brother else known["model"],
+        "serial": None if is_brother else known["serial"],
+        "firmware": None if is_brother else known["firmware"],
         "statusCode": None,
         "flags": [],
         "warnings": [],
         "since": now_iso(),
-        "counters": {"labelsTotal": None, "mileageM": None, "labelsPrinted": 0, "ribbonMm": 0},
+        "counters": {"labelsTotal": known["labelsTotal"], "mileageM": known["mileageM"],
+                     "labelsPrinted": 0, "ribbonMm": 0},
         "lastMediaChange": None,
         "lastMedia": None,
     }
@@ -150,9 +154,11 @@ def update(fields: dict) -> None:
     """Merge probe results into the snapshot; bump `since` when the status changes.
 
     A reachable reading whose flags cleared head_opened / out_of_paper /
-    out_of_ribbon (vs the last reachable reading) records a roll change.
+    out_of_ribbon (vs the last reachable reading) records a roll change. The
+    printer facts of a reachable reading go to the state file (see
+    consumables.LAST_SEEN_PERSIST_INTERVAL); becoming unreachable flushes lastSeen.
     """
-    global _last_flags
+    global _last_flags, _probed
     with _lock:
         if fields.get("reachable"):
             cause = consumables.media_change_cause(_last_flags, fields["flags"])
@@ -168,7 +174,19 @@ def update(fields: dict) -> None:
         after = (_snapshot.get("reachable"), _snapshot.get("flags"), _snapshot.get("warnings"))
         if after != before:
             _snapshot["since"] = now_iso()
-    if after != before:
+        if fields.get("reachable"):
+            consumables.record_printer_facts({
+                "lastSeen": _snapshot["lastSeen"], "model": _snapshot["model"], "serial": _snapshot["serial"],
+                "firmware": _snapshot["firmware"], "labelsTotal": _snapshot["counters"].get("labelsTotal"),
+                "mileageM": _snapshot["counters"].get("mileageM"),
+            })
+        elif "reachable" in fields and before[0]:
+            consumables.flush_last_seen()
+        # The first probe also logs: a printer already off at startup is no transition.
+        log_it = after != before or (not _probed and "reachable" in fields)
+        if "reachable" in fields:
+            _probed = True
+    if log_it:
         reachable, flags, warnings = after
         if not reachable:
             logger.warning("Printer unreachable")

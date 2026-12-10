@@ -25,7 +25,7 @@ No linter configured.
 - `worker.py` — print queue, batching/multi-column windows, dispatch to printer backend
 - `imaging.py` — image fetch + PCX/bitmap conversion, multi-column compositing
 - `status.py` — retained status snapshot on `<topic>/status`, service liveness on `<topic>/service` (+ Last Will there), status thread `poll_health()` (probe + publish)
-- `consumables.py` — persistent `labelsPrinted` / `ribbonMm` counters + roll-change detection, state in `config/state.json` (gitignored)
+- `consumables.py` — persistent `labelsPrinted` / `ribbonMm` counters + roll-change detection + last known printer facts (`lastSeen`, lifetime counters, identity; `lastSeen` writes throttled to 10 min), state in `config/state.json` (gitignored)
 - `commands.py` — `<topic>/cmd` handler (`restart`, `test_print`, `refresh_status`), replies on `<topic>/result`
 - `cache.py` — TTL image cache
 - `printers/__init__.py` — `device_lock` (serializes all printer I/O across worker, status thread, commands), `UnsupportedSizeError`

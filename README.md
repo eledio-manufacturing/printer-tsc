@@ -58,7 +58,7 @@ All derived from `mqtt.topic` (spec `doc/MSS_PRINTER_VIEW_DATA.md`):
 
 ## State file
 
-The service keeps its consumable counters (labels printed, ribbon used, last roll change) in `config/state.json`, next to `config.yaml`. Keep it across deployments: deleting it restarts the counters at 0 and breaks the roll estimates in MSS.
+The service keeps its consumable counters (labels printed, ribbon used, last roll change) and the last known printer facts (last seen, lifetime counters, identity) in `config/state.json`, next to `config.yaml`. Keep it across deployments: deleting it restarts the counters at 0 and breaks the roll estimates in MSS.
 
 ## Change of printer name
 * in the `config.yaml` (usually in the `/srv/printer/config/config.yaml`) edit mqtt topic

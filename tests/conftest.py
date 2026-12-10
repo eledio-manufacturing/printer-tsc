@@ -139,13 +139,13 @@ def make_config(printer: dict) -> AppConfig:
 def isolated_state(tmp_path, monkeypatch):
     """Fresh consumables / status module state per test; state file under tmp_path."""
     monkeypatch.setattr(consumables, "STATE_PATH", tmp_path / "state.json")
-    monkeypatch.setattr(consumables, "_state", {
-        "labelsPrinted": 0, "ribbonMm": 0.0, "lastMediaChange": None, "lastMedia": None, "lastJobSize": None,
-    })
+    monkeypatch.setattr(consumables, "_state", consumables._default_state())
+    monkeypatch.setattr(consumables, "_saved_last_seen", None)
     monkeypatch.setattr(status, "_client", None)
     monkeypatch.setattr(status, "_topic", None)
     monkeypatch.setattr(status, "_snapshot", {})
     monkeypatch.setattr(status, "_last_flags", None)
+    monkeypatch.setattr(status, "_probed", False)
     monkeypatch.setattr(status, "_tsc_unsupported", set())
     monkeypatch.setattr(status, "_tsc_info_done", False)
     monkeypatch.setattr(status, "_refresh", threading.Event())
