@@ -925,6 +925,7 @@ Page `/printer/:id` (`PrintHistory.tsx`): switch to `printJobs` (paginated by jo
 9. Test print stays the service `test_print` command: no `printHistory` row, no confirm.
 10. Consumables are estimated (exact remaining counts are not available from TSC / Brother QL).
 11. Restart / Tisk privilege: new privilege `printerOperate` (`UserPrivileges` + `UserPrivilegesInp` + permission rules; stored in the `user.privileges` jsonb), independent of `masterDataUpdate`.
+12. MSS implementation choices in §10, confirmed 2026-12-10: `printJobId` is set in `printLabel`, so every print path gets one (`repeatPrint`: new id per call, copies `labelId` / `itemId`); statuses come from a separate `getPrinterStatuses(ids)` query; history is grouped server-side (`Printer.printJobs`); command outcomes are a result enum, not GraphQL errors; `confirmPrinterMediaChange` reads counters from the broker, rejects a `ts` mismatch, is idempotent, `ts = null` starts a roll from the current counters; snapshots older than 5 min are stale; `printerOperate` also gates `confirmPrinterMediaChange` and `repeatPrint` (`masterDataUpdate` or `printerOperate`), `/printer` is visible with either privilege, editing stays `masterDataUpdate`, migration 0087 grants `printerOperate` to every `masterDataUpdate` user; a `topicName` change clears the old topic's retained messages; Czech texts and the 10 min "Bez potvrzení" rule as in §10.6.
 
 ### Open
 
