@@ -245,6 +245,9 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
         # the poll and confirm silently. Keep polling: the operator may resume in time.
         if not (code & (0x20 | STATUS_PAUSE)):
             break
+    # TC300 (fw 2.13) with the ribbon missing: ESC!? stays 0x00 while the
+    # printer is in error and prints nothing; only ESC!S reports it.
+    code |= _extended_errors(address, port)
     if code & STATUS_ERROR_MASK:
         raise PrinterStatusError(code, "post_print")
     if code & 0x20:
@@ -264,6 +267,53 @@ WARNING_BITS = {
 
 def warning_flags(byte2: int) -> list[str]:
     return [name for bit, name in WARNING_BITS.items() if byte2 & bit]
+
+
+# ESC!S byte #4 (error) bits as ESC!? bits: A paper empty, B paper jam,
+# D ribbon empty, H ribbon jam, ` (0x60) print head open.
+EXT_ERROR4_BITS = {0x01: 0x04, 0x02: 0x02, 0x04: 0x08, 0x08: 0x08, 0x20: 0x01}
+EXT_MESSAGE_ERROR = 0x45  # byte #1 "E": printer error
+ESC_S_TIMEOUT = 0.5
+
+_esc_s_unsupported = False  # set once the firmware gave no valid ESC!S reply
+
+
+class ExtendedStatusUnsupported(OSError):
+    """The printer answered ESC!S with nothing valid (firmware before V6.29 EZ)."""
+
+
+def extended_error_code(ext: bytes) -> int:
+    """Errors of the 4 ESC!S status bytes as an ESC!? code (0 = no error).
+
+    Byte #3 errors (head / motor overheat, head error, cutter jam, memory) and
+    an "E" message without a cause (TC300 fw 2.13 with the ribbon missing)
+    map to other_error (0x80).
+    """
+    message, _warning, error3, error4 = ext
+    code = 0
+    for bit, status_bit in EXT_ERROR4_BITS.items():
+        if error4 & bit:
+            code |= status_bit
+    if error3 & 0x3F:
+        code |= 0x80
+    if message == EXT_MESSAGE_ERROR and not code:
+        code |= 0x80
+    return code
+
+
+def _extended_errors(address: str, port: int) -> int:
+    """ESC!S errors as an ESC!? code; 0 when unknown (no reply, unsupported firmware)."""
+    global _esc_s_unsupported
+    if _esc_s_unsupported:
+        return 0
+    try:
+        return extended_error_code(query_extended_status(address, port, timeout=ESC_S_TIMEOUT))
+    except ExtendedStatusUnsupported as e:
+        logger.info("TSC printer doesn't answer ESC!S (%s), print errors from ESC!? only", e)
+        _esc_s_unsupported = True
+    except OSError:
+        pass
+    return 0
 
 
 def _read_line(s: socket.socket, terminators: bytes = b"\r\n", limit: int = 256) -> bytes:
@@ -312,7 +362,7 @@ def query_extended_status(address: str, port: int, timeout: float = 2.0) -> byte
     data = _query(address, port, b"\x1b!S", timeout, reader)
     start = data.find(b"\x02")
     if start < 0 or len(data) < start + 6 or data[start + 5] != 0x03:
-        raise OSError(f"invalid ESC!S reply {data!r}")
+        raise ExtendedStatusUnsupported(f"invalid ESC!S reply {data!r}")
     return data[start + 1:start + 5]
 
 

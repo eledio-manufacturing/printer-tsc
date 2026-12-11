@@ -199,3 +199,20 @@ def test_brother_usb_lookup_matches_configured_vendor_product(monkeypatch):
     assert brother.query_flags("QL-500", "usb://0x04f9:0x2015") == (False, [])
     assert brother.reset_usb("usb://0x04f9:0x2015") is False
     assert finds == [{"idVendor": 0x04f9, "idProduct": 0x2015}] * 2
+
+
+@pytest.mark.parametrize("ext, flags", [
+    (b"E@@@", ["other_error"]),       # TC300 fw 2.13, ribbon missing: error without a cause
+    (b"E@@D", ["out_of_ribbon"]),
+    (b"E@@H", ["out_of_ribbon"]),     # ribbon jam
+    (b"E@@A", ["out_of_paper"]),
+    (b"E@@B", ["paper_jam"]),
+    (b"E@@`", ["head_opened"]),
+    (b"E@A@", ["other_error"]),       # print head overheat
+    (b"@@@@", []),
+])
+def test_esc_s_errors_reach_flags_when_esc_q_says_normal(client, fake_tsc, ext, flags):
+    fake_tsc.ext = ext  # ESC!? stays 0x00
+    status.refresh()
+    payload = last_status(client)
+    assert payload["statusCode"] == 0 and payload["flags"] == flags

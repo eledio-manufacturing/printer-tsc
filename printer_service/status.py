@@ -313,12 +313,7 @@ def _probe_tsc(printer) -> dict:
         logger.debug("TSC status query failed: %s", e)
         return {"reachable": False, "statusCode": None, "flags": [], "warnings": []}
 
-    fields: dict = {
-        "reachable": True,
-        "lastSeen": now_iso(),
-        "statusCode": code,
-        "flags": tsc.status_flags(code),
-    }
+    fields: dict = {"reachable": True, "lastSeen": now_iso(), "statusCode": code}
 
     if not _tsc_info_done:  # once per process, first time the printer answers
         fields["model"] = _tsc_setting(address, port, "model", "SYSTEM", "INFORMATION", "MODEL")
@@ -326,13 +321,19 @@ def _probe_tsc(printer) -> dict:
         fields["firmware"] = _tsc_setting(address, port, "firmware", "SYSTEM", "INFORMATION", "VERSION")
         _tsc_info_done = True
 
+    # ESC!S: low warnings, and errors ESC!? misses (TC300: ribbon missing).
     warnings: list[str] = []
     if "esc_s" not in _tsc_unsupported:
         try:
-            warnings = tsc.warning_flags(tsc.query_extended_status(address, port, timeout=QUERY_TIMEOUT)[1])
-        except OSError as e:
+            ext = tsc.query_extended_status(address, port, timeout=QUERY_TIMEOUT)
+            warnings = tsc.warning_flags(ext[1])
+            code |= tsc.extended_error_code(ext)
+        except tsc.ExtendedStatusUnsupported as e:
             logger.info("TSC printer doesn't answer ESC!S (%s), no paper/ribbon low warnings", e)
             _tsc_unsupported.add("esc_s")
+        except OSError as e:
+            logger.debug("TSC ESC!S query failed: %s", e)
+    fields["flags"] = tsc.status_flags(code)
     fields["warnings"] = warnings
 
     # Lifetime counters; a failed read keeps the last known value.

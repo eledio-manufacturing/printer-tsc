@@ -249,3 +249,11 @@ def test_retained_command_ignored(client, tsc_config, fake_tsc):
         retain=True, payload=b'{"request_id": "old", "cmd": "restart"}'))
     time.sleep(0.2)
     assert client.on(RESULT_TOPIC) == [] and fake_tsc.restarts == 0
+
+
+def test_test_print_fails_when_only_esc_s_reports_the_error(client, tsc_config, fake_tsc, print_worker):
+    """TC300 without ribbon: ESC!? 0x00, ESC!S "E@@@", nothing printed -> no false ok, nothing counted."""
+    fake_tsc.ext = b"E@@@"
+    results = send(client, tsc_config, {"request_id": "nr", "cmd": "test_print"})
+    assert results[-1] == {**results[-1], "status": "error", "error": "other_error"}
+    assert consumables.snapshot_fields()["counters"] == {"labelsPrinted": 0, "ribbonMm": 0}

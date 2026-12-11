@@ -106,7 +106,7 @@ Printer support:
 | | TSC (TCP) | Brother QL over USB | Brother QL over network (`tcp://`) |
 |---|---|---|---|
 | Printing, `confirmPrint` | yes | yes | yes — the printer sends no status back, so every sent job is confirmed as printed |
-| Status (`reachable`, `flags`) | `ESC!?` | `brother_ql` status over USB | **no** — the snapshot stays `reachable: false`, `flags: []`, so MSS shows it as Offline |
+| Status (`reachable`, `flags`) | `ESC!?` + errors from `ESC!S` | `brother_ql` status over USB | **no** — the snapshot stays `reachable: false`, `flags: []`, so MSS shows it as Offline |
 | `warnings` | `ESC!S` (firmware A2.08 EZD+ only) | `[]` | `[]` |
 | `model` / `serial` / `firmware` | `GETSETTING$` | `model` from config, others `null` | same |
 | `counters.labelsTotal`, `mileageM` | yes (if the printer answers) | `null` | `null` |
@@ -205,7 +205,7 @@ sequenceDiagram
 | `type` | `tsc` or `brother_ql` (config) |
 | `model`, `serial`, `firmware` | TSC `OUT "";GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried the first time the printer answers after a service start; until then the last known values from the state file. A key the printer doesn't answer is `null` and not asked again until restart (TC300 fw 2.13 on `tsc_03`: no serial). Brother: `model` from config, `serial` / `firmware` / `statusCode` `null` |
 | `statusCode` | raw `ESC!?` byte (TSC) |
-| `flags` | decoded error/state keys, worst first; Brother: normalized keys, see Brother mapping below. During a printer restart (§8) the snapshot is `reachable: false, flags: ["restarting"]` until the printer answers or the restart times out |
+| `flags` | decoded error/state keys, worst first. TSC: `ESC!?` bits plus the errors of `ESC!S` (byte #4 A `out_of_paper`, B `paper_jam`, D / H `out_of_ribbon`, `` ` `` `head_opened`; byte #3 errors and a byte #1 "E" without a cause `other_error`). The TC300 (fw 2.13, `tsc_03`) with the ribbon missing reports only `ESC!S` "E@@@" → `other_error`; the same check runs after every print, so such a job fails with note `other_error` instead of being confirmed. Brother: normalized keys, see Brother mapping below. During a printer restart (§8) the snapshot is `reachable: false, flags: ["restarting"]` until the printer answers or the restart times out |
 | `warnings` | TSC `ESC!S` status byte #2: `paper_low`, `ribbon_low` |
 | `since` | time the current `reachable` + `flags` combination first appeared |
 | `counters.labelsTotal` | TSC `OUT "";GETSETTING$("SYSTEM","RECORD","LABEL COUNTER")` (lifetime). Last known value while the printer doesn't answer, also across a service restart |
@@ -823,7 +823,7 @@ One FE map (e.g. `FE/src/pages/printers/printerKeys.ts`) used for `flags`, `warn
 | `replace_media` | flag, note (Brother) | `danger` | Vyměňte štítky |
 | `cutter_jam` | flag, note (Brother) | `danger` | Zaseknutý nůž |
 | `communication_error` | flag, note (Brother) | `danger` | Chyba komunikace |
-| `other_error` | flag, note | `danger` | Chyba tiskárny |
+| `other_error` | flag, note | `danger` | Chyba tiskárny (zkontrolujte pásku) — the TC300 reports a missing ribbon only this way |
 | `unreachable` | note | `danger` | Tiskárna nedostupná |
 | `image_fetch_failed` | note | `danger` | Nepodařilo se stáhnout štítek |
 | `restart_timeout` | command `error` (restart) | `danger` | Tiskárna po restartu nenaběhla, zkontrolujte napájení |
