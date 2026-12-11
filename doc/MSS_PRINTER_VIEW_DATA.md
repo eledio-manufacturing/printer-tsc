@@ -209,7 +209,7 @@ sequenceDiagram
 | `warnings` | TSC `ESC!S` status byte #2: `paper_low`, `ribbon_low` |
 | `since` | time the current `reachable` + `flags` combination first appeared |
 | `counters.labelsTotal` | TSC `OUT "";GETSETTING$("SYSTEM","RECORD","LABEL COUNTER")` (lifetime). Last known value while the printer doesn't answer, also across a service restart |
-| `counters.mileageM` | TSC `~!@` (lifetime, integer part). Unit not stated in the TSPL manual; `tsc_03` reports 60 at 1552 labels, consistent with metres — confirm on a known roll. Last known value while the printer doesn't answer, also across a service restart |
+| `counters.mileageM` | TSC `~!@` (lifetime, integer part). Unit: metres, measured on `tsc_03` (TC300 fw 2.13): printing 43 blank 76.2×25.4 mm labels (gap 3 mm, ~1.22 m) raised it from 60 to 62 and `labelsTotal` by 43; 62 m over 1597 labels is ~39 mm per label. Last known value while the printer doesn't answer, also across a service restart |
 | `counters.labelsPrinted`, `counters.ribbonMm` | service-side monotonic counters, see §6 |
 | `lastMediaChange` | last suspected roll change: time, cause and service counters at that moment, see §6 |
 | `lastMedia` | TSPL `SIZE`/`GAP` of the last printed job (TSC) |
@@ -257,7 +257,7 @@ Neither TSC nor Brother QL reports remaining labels or ribbon length. TSC report
 - **MSS** stores the `lastMediaChange.ts` it has already handled (`Printer.mediaChangeHandledAt`). When the snapshot shows a newer one, the view asks the user to confirm the roll change (and its capacity). On confirmation MSS stores `lastMediaChange.counters` as the baseline for that roll in `Printer.labelsBaseline` / `ribbonBaselineMm`. MSS has no background reader, so nothing happens while the view is closed; the latest detection waits in the retained status. Algorithm: §10.7.
 - MSS computes `n = total − (counters.now − baseline)`, separately for labels and ribbon.
 - Only the latest detection is kept. If several happen before MSS reads the status, the latest wins — which is the one that matters for the current roll. A head open without an actual roll change only produces a detection the user can dismiss; the baseline stays as is.
-- Lifetime counters (`labelsTotal`, `mileageM`) allow cross-checking the service's counters.
+- Lifetime counters (`labelsTotal`, `mileageM`) allow cross-checking the service's counters. `labelsTotal` is not monotonic: `tsc_03` reported 1553, then 1550 after a power cycle (probably saved to flash only now and then).
 
 ```mermaid
 flowchart TD
@@ -638,7 +638,7 @@ type PrinterSnapshot {
 type PrinterCounters {
     """Printer lifetime label counter (TSC); null = not reported"""
     labelsTotal: Int
-    """Printer lifetime mileage (TSC); null = not reported"""
+    """Printer lifetime mileage in metres (TSC); null = not reported"""
     mileageM: Int
     """Labels printed by the service (never reset)"""
     labelsPrinted: Int!
@@ -936,4 +936,3 @@ Page `/printer/:id` (`PrintHistory.tsx`): switch to `printJobs` (paginated by jo
 ### Open
 
 1. Broker ACL (§10.10): who maintains it, whether the printers have per-printer users, and the MSS user's access to the new topics. The `topicName` values in the MSS DB must equal the deployed ones in §9.
-2. Unit of `mileageM` (`~!@`): confirm on a known roll.
