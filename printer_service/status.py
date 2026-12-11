@@ -55,6 +55,7 @@ _service_topic: str | None = None
 _snapshot: dict = {}
 _last_flags: list[str] | None = None  # flags of the last reachable reading, for roll-change detection
 _probed = False  # a probe result was merged since startup (logs an unreachable printer at startup)
+_restarting = False  # a restart command is waiting for the printer to come back (flag `restarting`)
 
 # TSC capability memory: queries that never answered aren't retried on every
 # probe (each costs a socket timeout while holding device_lock).
@@ -160,6 +161,8 @@ def update(fields: dict) -> None:
     """
     global _last_flags, _probed
     with _lock:
+        if _restarting and fields.get("reachable") is False:
+            fields = {**fields, "flags": ["restarting"]}
         if fields.get("reachable"):
             cause = consumables.media_change_cause(_last_flags, fields["flags"])
             _last_flags = fields["flags"]
@@ -189,7 +192,7 @@ def update(fields: dict) -> None:
     if log_it:
         reachable, flags, warnings = after
         if not reachable:
-            logger.warning("Printer unreachable")
+            logger.warning("Printer restarting" if "restarting" in flags else "Printer unreachable")
         else:
             level = logger.warning if flags and flags != ["printing"] else logger.info
             level("Printer status: flags=%s warnings=%s", flags or ["normal"], warnings)
@@ -210,6 +213,39 @@ def publish() -> None:
     client.publish(topic, payload, qos=1, retain=True)
 
 
+def set_restarting(on: bool) -> None:
+    """Start / end a printer restart window (spec §5 flag `restarting`).
+
+    Start: the snapshot turns `reachable: false, flags: ["restarting"]` right
+    away (the printer drops off the network on ESC!C), and every unreachable
+    reading keeps that flag. End: an answering printer has already replaced the
+    flag with its real ones; a printer still down becomes plain unreachable.
+    """
+    global _restarting
+    with _lock:
+        _restarting = on
+    if on:
+        update({"reachable": False, "flags": [], "warnings": []})
+    elif "restarting" in snapshot().get("flags", []):
+        update({"flags": []})
+
+
+def probe_now() -> bool:
+    """Probe, merge and publish; the caller holds device_lock. Returns whether the printer answered."""
+    _probe_and_merge()
+    publish()
+    return bool(snapshot().get("reachable"))
+
+
+def _probe_and_merge() -> None:
+    try:
+        fields = _probe()
+    except Exception as e:
+        logger.error("Status probe failed: %s", e)
+        fields = {}
+    update(fields)
+
+
 def request_refresh() -> None:
     """Ask the status thread to probe + publish now instead of at the next heartbeat."""
     _refresh.set()
@@ -224,13 +260,9 @@ def refresh(wait: float = 0) -> None:
     acquired = device_lock.acquire(timeout=wait) if wait > 0 else device_lock.acquire(blocking=False)
     if acquired:
         try:
-            fields = _probe()
-        except Exception as e:
-            logger.error("Status probe failed: %s", e)
-            fields = {}
+            _probe_and_merge()
         finally:
             device_lock.release()
-        update(fields)
     publish()
 
 

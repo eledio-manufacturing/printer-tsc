@@ -247,7 +247,7 @@ Retained commands are ignored (a replay on every reconnect could loop a restart)
 
 | `cmd` | Behaviour |
 |---|---|
-| `restart` | TSC: `ESC!C` (restart without AUTO.BAS; never `ESC!R`, which deletes downloaded files). Brother: USB reset. Waits up to 15 s for a running print (`device_lock`), else `error: printer busy printing`. With `"target": "service"` the process re-execs itself (`os.execv`) once `received` is delivered — no final result. |
+| `restart` | TSC: `ESC!C` (restart without AUTO.BAS; never `ESC!R`, which deletes downloaded files). Brother: USB reset. Waits up to 15 s for a running print (`device_lock`), else `error: printer busy printing`. Then it keeps `device_lock` (print jobs wait), publishes `/status` with `reachable: false, flags: ["restarting"]` and probes every 2 s (`RESTART_POLL`); `ok` once the printer answers again (an answer before `RESTART_GRACE` = 6 s counts only after the printer was seen down, so the not-yet-rebooted printer isn't taken as back), `error: restart_timeout` after `RESTART_TIMEOUT` = 20 s (within the MSS 25 s deadline), after which the status is plain unreachable. With `"target": "service"` the process re-execs itself (`os.execv`) once `received` is delivered — no final result. |
 | `test_print` | Service-made label (`TEST`, topic, local time) at the pixel size of the last printed job (`lastJobSize` in the state file; before the first job TSC 584x280 / Brother 696x271), queued through the normal print path (batching, status verification, counters) with no `print_id`, so no confirmPrint. `ok` when it printed, `error` with the failure note key otherwise, or after 20 s. |
 | `refresh_status` | Immediate probe + status publish (waits up to 15 s for a running print), then `ok`. |
 

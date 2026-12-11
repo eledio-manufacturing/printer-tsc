@@ -205,7 +205,7 @@ sequenceDiagram
 | `type` | `tsc` or `brother_ql` (config) |
 | `model`, `serial`, `firmware` | TSC `OUT "";GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried the first time the printer answers after a service start; until then the last known values from the state file. A key the printer doesn't answer is `null` and not asked again until restart (TC300 fw 2.13 on `tsc_03`: no serial). Brother: `model` from config, `serial` / `firmware` / `statusCode` `null` |
 | `statusCode` | raw `ESC!?` byte (TSC) |
-| `flags` | decoded error/state keys, worst first; Brother: normalized keys, see Brother mapping below |
+| `flags` | decoded error/state keys, worst first; Brother: normalized keys, see Brother mapping below. During a printer restart (§8) the snapshot is `reachable: false, flags: ["restarting"]` until the printer answers or the restart times out |
 | `warnings` | TSC `ESC!S` status byte #2: `paper_low`, `ribbon_low` |
 | `since` | time the current `reachable` + `flags` combination first appeared |
 | `counters.labelsTotal` | TSC `OUT "";GETSETTING$("SYSTEM","RECORD","LABEL COUNTER")` (lifetime). Last known value while the printer doesn't answer, also across a service restart |
@@ -376,7 +376,7 @@ sequenceDiagram
 
 | `cmd` | Behaviour | Final result within |
 |---|---|---|
-| `restart` | TSC: `ESC!C` (restart without AUTO.BAS; `ESC!R` is never used, it deletes files downloaded to printer memory). Brother: USB reset. Waits for a running print to release the printer; `error` "printer busy printing" after 15 s. | ≤ 15 s |
+| `restart` | TSC: `ESC!C` (restart without AUTO.BAS; `ESC!R` is never used, it deletes files downloaded to printer memory). Brother: USB reset. Waits for a running print to release the printer; `error` "printer busy printing" after 15 s. Then publishes `/status` with `flags: ["restarting"]`, probes every 2 s and sends `ok` once the printer answers again (an answer in the first 6 s counts only after the printer was seen down). No answer within 20 s → `error` `restart_timeout` and the status becomes plain unreachable. Print jobs wait for the restart to end. TC300 on `tsc_03` is back ~6 s after `ESC!C`; one of three restarts never came back and needed a power cycle. | ≤ 20 s (≤ 35 s after a running print) |
 | `restart` + `"target": "service"` | restarts the service process. Only `received` is sent; the new process publishes `/service` with a new `ts`. | `received` only |
 | `test_print` | prints a service-made text label (topic, model, time) through the normal print path, sized as the last printed job, or 584×280 px (TSC) / 696×271 px (Brother) when the service has printed nothing yet. Creates no `printHistory` row and sends no confirm (§11 decision 9). A failure gives `error` with a note key (§7), or "test print not finished within 20 s". | ≤ 20 s |
 | `refresh_status` | immediate status probe + publish of `/status`, then `ok` | ≤ 15 s |
@@ -792,6 +792,7 @@ The FE derives the primary tag per printer, first matching rule wins:
 | 1 | `service == null && snapshot == null` | `secondary` | Neznámý stav | — |
 | 2 | `service.online == false` | `secondary` | Služba neběží | `snapshot.ts`, else `service.ts`, else none |
 | 3 | `snapshot == null`, or `now − snapshot.ts > 5 min` | `secondary` | Stav neznámý | `snapshot.ts` if set |
+| 4a | `snapshot.reachable == false` and `"restarting"` in `snapshot.flags` | `info` | Restartuje se | — |
 | 4 | `snapshot.reachable == false` | `secondary` | Offline | `snapshot.lastSeen` (persisted by the service, survives its restarts); `null` only if the printer was never seen → "Nikdy neodpověděla" |
 | 5 | any `flags` / `warnings` | worst severity of all keys (§10.6) | text of the worst key | — |
 | 6 | otherwise | `success` | Online | — |
@@ -810,6 +811,7 @@ One FE map (e.g. `FE/src/pages/printers/printerKeys.ts`) used for `flags`, `warn
 | Key | Where | Severity | Text |
 |---|---|---|---|
 | `printing` | flag (TSC) | `success` | Tiskne |
+| `restarting` | flag (with `reachable: false`) | `info` | Restartuje se |
 | `pause` | flag, note (TSC) | `info` | Pozastaveno |
 | `head_opened` | flag, note | TSC `info`, Brother `warning` | TSC: Otevřená hlava; Brother: Otevřený kryt |
 | `busy` | flag (Brother) | `info` | Zaneprázdněna |
@@ -824,6 +826,7 @@ One FE map (e.g. `FE/src/pages/printers/printerKeys.ts`) used for `flags`, `warn
 | `other_error` | flag, note | `danger` | Chyba tiskárny |
 | `unreachable` | note | `danger` | Tiskárna nedostupná |
 | `image_fetch_failed` | note | `danger` | Nepodařilo se stáhnout štítek |
+| `restart_timeout` | command `error` (restart) | `danger` | Tiskárna po restartu nenaběhla, zkontrolujte napájení |
 | `unsupported_size:WxH` | note | `danger` | Nepodporovaný rozměr W×H px |
 | `image_size_mismatch` | note | `danger` | Štítek má jiný rozměr než tiskárna |
 | `head_closed` | `lastMediaChange.cause` | — | Zavřena hlava |

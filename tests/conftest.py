@@ -146,6 +146,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(status, "_snapshot", {})
     monkeypatch.setattr(status, "_last_flags", None)
     monkeypatch.setattr(status, "_probed", False)
+    monkeypatch.setattr(status, "_restarting", False)
     monkeypatch.setattr(status, "_tsc_unsupported", set())
     monkeypatch.setattr(status, "_tsc_info_done", False)
     monkeypatch.setattr(status, "_refresh", threading.Event())

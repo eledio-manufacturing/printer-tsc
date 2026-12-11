@@ -13,6 +13,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from datetime import datetime
 
 from printer_service import consumables, imaging, runtime, status, worker
@@ -26,6 +27,13 @@ COMMANDS = ("restart", "test_print", "refresh_status")
 # MSS waits up to 25 s for the final result; finish (or give up) before that.
 PRINTER_WAIT = 15.0     # wait for a running print to release the printer (restart)
 TEST_PRINT_WAIT = 20.0  # batching window + print + status verification
+
+# Restart: `ok` only once the printer answers again. TC300 is back ~6 s after
+# ESC!C; one in three restarts on tsc_03 never came back (power cycle needed),
+# which gives `error` "restart_timeout" within the MSS deadline.
+RESTART_TIMEOUT = 20.0  # give up waiting for the printer
+RESTART_POLL = 2.0      # probe interval while waiting
+RESTART_GRACE = 6.0     # an answer this early counts only after the printer was seen down
 
 # test_print label size when no job has been printed yet (lastJobSize unknown).
 DEFAULT_TEST_SIZE = {"tsc": (584, 280), "brother_ql": (696, 271)}
@@ -119,7 +127,11 @@ def _run(client, request_id, cmd: str, msg: dict, received) -> None:
 
 
 def _restart_printer() -> None:
-    """TSC: ESC!C (never ESC!R, it deletes downloaded files). Brother: USB reset."""
+    """TSC: ESC!C (never ESC!R, it deletes downloaded files). Brother: USB reset.
+
+    Holds device_lock until the printer answers again: print jobs wait for the
+    restart instead of failing against a rebooting printer.
+    """
     printer = runtime.config.printer
     if not device_lock.acquire(timeout=PRINTER_WAIT):
         raise CommandError("printer busy printing")
@@ -129,9 +141,31 @@ def _restart_printer() -> None:
                 raise CommandError("Brother printer not found on USB")
         else:
             tsc.restart(printer.address, printer.port)
+        status.set_restarting(True)
+        status.publish()
+        try:
+            back = _wait_until_back()
+        finally:
+            status.set_restarting(False)
+            status.publish()
     finally:
         device_lock.release()
-    status.request_refresh()
+    if not back:
+        raise CommandError("restart_timeout")
+
+
+def _wait_until_back() -> bool:
+    start = time.monotonic()
+    seen_down = False
+    while time.monotonic() - start < RESTART_TIMEOUT:
+        time.sleep(RESTART_POLL)
+        if not status.probe_now():
+            seen_down = True
+        elif seen_down or time.monotonic() - start >= RESTART_GRACE:
+            logger.info("Printer back %.0f s after restart", time.monotonic() - start)
+            return True
+    logger.error("Printer did not answer within %.0f s after restart", RESTART_TIMEOUT)
+    return False
 
 
 def _restart_service(received) -> None:

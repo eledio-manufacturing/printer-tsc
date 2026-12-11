@@ -75,12 +75,60 @@ def test_refresh_status(client, tsc_config):
     assert len(client.on(f"{TOPIC}/status")) == n_status + 1
 
 
+@pytest.fixture(autouse=True)
+def fast_restart(monkeypatch):
+    monkeypatch.setattr(commands, "RESTART_POLL", 0.05)
+    monkeypatch.setattr(commands, "RESTART_GRACE", 0.2)
+    monkeypatch.setattr(commands, "RESTART_TIMEOUT", 1.0)
+
+
 def test_restart_tsc_sends_esc_c_never_esc_r(client, tsc_config, fake_tsc):
     results = send(client, tsc_config, {"request_id": "r-2", "cmd": "restart"})
     assert [r["status"] for r in results] == ["received", "ok"]
     time.sleep(0.2)
     assert fake_tsc.restarts == 1
     assert not any(b"\x1b!R" in raw for raw in fake_tsc.raw)
+
+
+def _unreachable_then(monkeypatch, down: int | None):
+    """Probe answers unreachable `down` times, then the real (fake) printer; None = never comes back."""
+    from printer_service import status
+    real, calls = status._probe, []
+
+    def probe():
+        calls.append(1)
+        if down is None or len(calls) <= down:
+            return {"reachable": False, "statusCode": None, "flags": [], "warnings": []}
+        return real()
+    monkeypatch.setattr(status, "_probe", probe)
+
+
+def test_restart_ok_only_when_printer_back(client, tsc_config, monkeypatch):
+    _unreachable_then(monkeypatch, down=3)
+    results = send(client, tsc_config, {"request_id": "r-b", "cmd": "restart"})
+    assert [r["status"] for r in results] == ["received", "ok"]
+    snaps = client.on(f"{TOPIC}/status")
+    assert {"reachable": False, "flags": ["restarting"]}.items() <= snaps[0].items()
+    assert all(s["flags"] == ["restarting"] for s in snaps if not s["reachable"])
+    assert snaps[-1]["reachable"] is True and snaps[-1]["flags"] == []
+
+
+def test_restart_timeout_when_printer_never_back(client, tsc_config, monkeypatch):
+    _unreachable_then(monkeypatch, down=None)
+    results = send(client, tsc_config, {"request_id": "r-t", "cmd": "restart"})
+    assert results[-1] == {**results[-1], "status": "error", "error": "restart_timeout"}
+    last = client.on(f"{TOPIC}/status")[-1]
+    assert last["reachable"] is False and last["flags"] == []  # plain Offline once the window ends
+
+
+def test_restart_holds_printer_for_prints(client, tsc_config, monkeypatch):
+    _unreachable_then(monkeypatch, down=4)
+    commands.handle(client, tsc_config, SimpleNamespace(retain=False, payload=b'{"request_id": "r-l", "cmd": "restart"}'))
+    time.sleep(0.1)
+    assert not device_lock.acquire(blocking=False)  # a print job would wait for the restart
+    send(client, tsc_config, {"request_id": "r-l2", "cmd": "refresh_status"})
+    assert device_lock.acquire(timeout=2)
+    device_lock.release()
 
 
 def test_restart_waits_for_print_then_errors(client, tsc_config, monkeypatch):
@@ -101,6 +149,7 @@ def test_restart_brother_usb_reset(monkeypatch):
     status.init(client, cfg)
     resets = []
     monkeypatch.setattr(brother, "reset_usb", lambda ident: resets.append(ident) or True)
+    monkeypatch.setattr(brother, "query_flags", lambda model, ident: (True, []))  # back after the reset
     assert [r["status"] for r in send(client, cfg, {"request_id": "b", "cmd": "restart"})] == ["received", "ok"]
     assert resets == ["usb://0x04f9:0x2015"]
     monkeypatch.setattr(brother, "reset_usb", lambda ident: False)
