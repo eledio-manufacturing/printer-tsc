@@ -99,6 +99,9 @@ def test_missing_or_corrupt_state_starts_at_zero():
     (["head_opened"], [], "head_closed"),
     (["out_of_paper"], [], "paper_restored"),
     (["out_of_ribbon"], [], "ribbon_restored"),
+    (["paper_jam"], [], "paper_jam_cleared"),
+    (["paper_jam", "head_opened"], [], "paper_jam_cleared"),
+    (["out_of_paper", "paper_jam"], [], "paper_restored"),
     (["out_of_ribbon", "out_of_paper", "head_opened"], [], "ribbon_restored"),  # most specific wins
     (["out_of_paper", "head_opened"], ["head_opened"], "paper_restored"),
     (["head_opened"], ["head_opened"], None),

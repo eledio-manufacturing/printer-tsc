@@ -31,6 +31,8 @@ STATE_PATH = Path(__file__).resolve().parent.parent / "config" / "state.json"
 MEDIA_CHANGE_CAUSES = [
     ("out_of_ribbon", "ribbon_restored"),
     ("out_of_paper", "paper_restored"),
+    # TC300 (fw 2.13) reports a missing label stock as paper_jam, not out_of_paper.
+    ("paper_jam", "paper_jam_cleared"),
     ("head_opened", "head_closed"),
 ]
 

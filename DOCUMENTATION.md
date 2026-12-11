@@ -230,7 +230,7 @@ Implements spec §6. Neither printer reports remaining labels / ribbon, so the s
 - `ribbonMm` += label height + gap (from the TSPL `SIZE` / `GAP` of the job) per printed **row** (TSC only). Kept as float, published rounded.
 - Only labels that actually printed count (per-label `on_printed` callback, multi-column after the row succeeded); `TEST_MODE` counts nothing.
 - `lastMedia` = `{widthMm, heightMm, gapMm}` of the last printed TSC job.
-- **Roll-change detection** (in `status.update`): when a reachable reading no longer has a flag the previous reachable reading had — `out_of_ribbon` → `ribbon_restored`, `out_of_paper` → `paper_restored`, `head_opened` → `head_closed` (most specific wins) — `lastMediaChange = {ts, cause, counters}` is overwritten. Only transitions seen by a probe count (a head open/close between two heartbeats is missed).
+- **Roll-change detection** (in `status.update`): when a reachable reading no longer has a flag the previous reachable reading had — `out_of_ribbon` → `ribbon_restored`, `out_of_paper` → `paper_restored`, `paper_jam` → `paper_jam_cleared` (TC300 fw 2.13 reports an empty roll as `paper_jam`), `head_opened` → `head_closed` (most specific wins) — `lastMediaChange = {ts, cause, counters}` is overwritten. Only transitions seen by a probe count (a head open/close between two heartbeats is missed).
 - **State file**: `config/state.json` next to `config/config.yaml`, resolved from the package location like `config.CONFIG_PATH` (gitignored). Written atomically (tmp + `os.replace`) after every change, loaded at startup. Deleting it restarts the counters at 0, which invalidates the roll baselines stored in MSS.
 
 ## Commands (`printer_service/commands.py`)

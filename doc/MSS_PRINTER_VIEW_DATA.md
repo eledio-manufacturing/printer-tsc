@@ -253,7 +253,7 @@ Neither TSC nor Brother QL reports remaining labels or ribbon length. TSC report
   - `labelsPrinted` += 1 per printed label. A multi-column print counts `cols` labels per row, including the blank cells of a partial row (unused columns stay blank, but the whole die-cut row is fed, so those stickers are consumed).
   - `ribbonMm` += (label height + gap) mm per printed **row**, not per label — a 6-up row uses ribbon once (TSC only; Brother stays 0).
   - Counters survive a service restart (`config/state.json`). If that file is lost, the counters restart at 0; MSS detects this (§10.7).
-- **Roll change detection**: when `head_opened` → closed (`cause: "head_closed"`), `out_of_paper` clears (`"paper_restored"`) or `out_of_ribbon` clears (`"ribbon_restored"`), the service overwrites `lastMediaChange` in the status snapshot with the time, cause and current counter values, and persists it with the counters. If several flags clear at once, the cause is `ribbon_restored` > `paper_restored` > `head_closed`. No separate event stream — MSS reads only the retained status.
+- **Roll change detection**: when `head_opened` → closed (`cause: "head_closed"`), `out_of_paper` clears (`"paper_restored"`), `paper_jam` clears (`"paper_jam_cleared"`) or `out_of_ribbon` clears (`"ribbon_restored"`), the service overwrites `lastMediaChange` in the status snapshot with the time, cause and current counter values, and persists it with the counters. If several flags clear at once, the cause is `ribbon_restored` > `paper_restored` > `paper_jam_cleared` > `head_closed`. `paper_jam` counts because the TC300 (fw 2.13, `tsc_03`) reports label stock pulled out of the gap sensor — the end of a roll — as `paper_jam` (bit 0x02), not `out_of_paper`; a real jam cleared gives a false suggestion, which MSS dismisses ("Nebyla výměna"). No separate event stream — MSS reads only the retained status.
 - **MSS** stores the `lastMediaChange.ts` it has already handled (`Printer.mediaChangeHandledAt`). When the snapshot shows a newer one, the view asks the user to confirm the roll change (and its capacity). On confirmation MSS stores `lastMediaChange.counters` as the baseline for that roll in `Printer.labelsBaseline` / `ribbonBaselineMm`. MSS has no background reader, so nothing happens while the view is closed; the latest detection waits in the retained status. Algorithm: §10.7.
 - MSS computes `n = total − (counters.now − baseline)`, separately for labels and ribbon.
 - Only the latest detection is kept. If several happen before MSS reads the status, the latest wins — which is the one that matters for the current roll. A head open without an actual roll change only produces a detection the user can dismiss; the baseline stays as is.
@@ -648,7 +648,7 @@ type PrinterCounters {
 
 type PrinterMediaChange {
     ts: DateTime!
-    """head_closed, paper_restored or ribbon_restored"""
+    """head_closed, paper_restored, paper_jam_cleared or ribbon_restored"""
     cause: String!
     """Service counters at the change; labelsTotal and mileageM are null"""
     counters: PrinterCounters!
@@ -819,7 +819,7 @@ One FE map (e.g. `FE/src/pages/printers/printerKeys.ts`) used for `flags`, `warn
 | `ribbon_low` | warning (TSC) | `warning` | Dochází páska |
 | `out_of_paper` | flag, note | `danger` | Došly štítky |
 | `out_of_ribbon` | flag, note (TSC) | `danger` | Došla páska |
-| `paper_jam` | flag, note (TSC) | `danger` | Zaseknutý papír |
+| `paper_jam` | flag, note (TSC) | `danger` | Zaseknutý papír nebo došly štítky (TC300 reports an empty roll this way) |
 | `replace_media` | flag, note (Brother) | `danger` | Vyměňte štítky |
 | `cutter_jam` | flag, note (Brother) | `danger` | Zaseknutý nůž |
 | `communication_error` | flag, note (Brother) | `danger` | Chyba komunikace |
@@ -831,6 +831,7 @@ One FE map (e.g. `FE/src/pages/printers/printerKeys.ts`) used for `flags`, `warn
 | `image_size_mismatch` | note | `danger` | Štítek má jiný rozměr než tiskárna |
 | `head_closed` | `lastMediaChange.cause` | — | Zavřena hlava |
 | `paper_restored` | `lastMediaChange.cause` | — | Doplněny štítky |
+| `paper_jam_cleared` | `lastMediaChange.cause` | — | Odstraněna chyba papíru |
 | `ribbon_restored` | `lastMediaChange.cause` | — | Doplněna páska |
 
 Print history state column: `Created` → `info` "Odesláno" (older than 10 min: `warning` "Bez potvrzení"), `Done` → `success` "Vytištěno", `Error` → `danger` "Chyba" + translated note.
