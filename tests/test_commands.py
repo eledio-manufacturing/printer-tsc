@@ -95,7 +95,7 @@ def _unreachable_then(monkeypatch, down: int | None):
     from printer_service import status
     real, calls = status._probe, []
 
-    def probe():
+    def probe(detail=False):
         calls.append(1)
         if down is None or len(calls) <= down:
             return {"reachable": False, "statusCode": None, "flags": [], "warnings": []}

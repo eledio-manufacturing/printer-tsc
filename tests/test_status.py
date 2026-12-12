@@ -97,7 +97,7 @@ def test_unreachable(client, fake_tsc):
 
 def test_busy_printer_heartbeat_does_not_probe(client, monkeypatch):
     probes = []
-    monkeypatch.setattr(status, "_probe", lambda: probes.append(1) or {})
+    monkeypatch.setattr(status, "_probe", lambda detail=False: probes.append(1) or {})
     with device_lock:
         status.refresh()
     assert probes == [] and len(client.on(STATUS_TOPIC)) == 1
@@ -112,8 +112,8 @@ class _Stop(Exception):
 def _run_poll(monkeypatch, interval, calls_needed):
     calls = []
 
-    def fake_refresh(wait=0):
-        calls.append(time.monotonic())
+    def fake_refresh(wait=0, detail=True):
+        calls.append(detail)
         if len(calls) >= calls_needed:
             raise _Stop
 
@@ -145,7 +145,51 @@ def test_request_refresh_wakes_poll_without_interval(monkeypatch):
     assert len(calls) == 1  # startup probe only, no periodic heartbeat when disabled
     status.request_refresh()
     t.join(2)
-    assert len(calls) == 2
+    assert calls == [True, True]  # a requested probe (print, reconnect) is detailed
+
+
+def test_heartbeat_is_light_after_the_startup_probe(monkeypatch):
+    t, calls, errors = _run_poll(monkeypatch, 0.05, 3)
+    t.join(2)
+    # startup detailed, plain heartbeats light (a stray request_refresh from another test's
+    # print worker may make one of them detailed)
+    assert calls[0] is True and False in calls[1:]
+
+
+def test_light_probe_sends_only_esc_q(client, fake_tsc):
+    status.refresh()  # startup: identity, ESC!S, counters
+    fake_tsc.raw.clear()
+    status.refresh(detail=False)
+    time.sleep(0.2)
+    assert [r for r in fake_tsc.raw if r] == [b"\x1b!?"]
+
+
+def test_esc_s_kept_while_it_reports_an_error(client, fake_tsc):
+    status.refresh()
+    fake_tsc.ext = b"E@@@"  # error ESC!? doesn't show
+    status.refresh()  # detailed probe finds it
+    assert last_status(client)["flags"] == ["other_error"]
+    status.refresh(detail=False)
+    assert last_status(client)["flags"] == ["other_error"]  # still asked: not dropped by a light probe
+    fake_tsc.ext = b"@@@@"
+    status.refresh(detail=False)
+    assert last_status(client)["flags"] == []
+
+
+def test_counters_rate_limited(client, fake_tsc, monkeypatch):
+    monkeypatch.setattr(status, "COUNTER_INTERVAL", 600.0)
+    status.refresh()
+    fake_tsc.settings["LABEL COUNTER"] = "182341"
+    status.refresh()
+    assert last_status(client)["counters"]["labelsTotal"] == 182340  # read again only after 10 min
+
+
+def test_unanswered_query_of_a_hanging_printer_is_not_marked_unsupported(client, fake_tsc, monkeypatch):
+    from printer_service.printers import tsc
+    monkeypatch.setattr(tsc, "query_mileage", lambda *a, **k: None)
+    monkeypatch.setattr(tsc, "query_status", lambda *a, **k: (_ for _ in ()).throw(OSError("timed out")))
+    status._mark_unsupported("127.0.0.1", fake_tsc.port, "mileage", "~!@")
+    assert "mileage" not in status._tsc_unsupported
 
 
 def test_heartbeat_interval_per_printer(tsc_config):

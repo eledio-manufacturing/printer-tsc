@@ -150,6 +150,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(tsc, "_esc_s_unsupported", False)
     monkeypatch.setattr(status, "_tsc_unsupported", set())
     monkeypatch.setattr(status, "_tsc_info_done", False)
+    monkeypatch.setattr(status, "_counters_read_at", None)
+    monkeypatch.setattr(status, "_ext_error", False)
+    monkeypatch.setattr(status, "COUNTER_INTERVAL", 0.0)
     monkeypatch.setattr(status, "_refresh", threading.Event())
     # Short batching windows keep worker tests fast.
     monkeypatch.setattr(worker, "BATCH_WINDOW", 0.2)

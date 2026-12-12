@@ -15,6 +15,7 @@ computes the offline duration from `status.ts`.
 import json
 import logging
 import threading
+import time
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,11 @@ BROTHER_HEARTBEAT = 60.0
 # Socket timeout for identity / counter / ESC!S queries. Some keys never get a
 # reply (TC300: SERIAL), and each probe holds device_lock while it waits.
 QUERY_TIMEOUT = 0.5
+
+# Lifetime counters (LABEL COUNTER, ~!@) are read at most this often, and only
+# in a detailed probe. tsc_03 (TC300 fw 2.13) hung twice within days once every
+# heartbeat sent these queries; the production printers only ever got ESC!?.
+COUNTER_INTERVAL = 600.0  # s
 
 # How long an explicit refresh (refresh_status command) waits for a print in
 # progress to release the printer before publishing the last known state.
@@ -61,6 +67,8 @@ _restarting = False  # a restart command is waiting for the printer to come back
 # probe (each costs a socket timeout while holding device_lock).
 _tsc_unsupported: set[str] = set()
 _tsc_info_done = False
+_counters_read_at: float | None = None  # monotonic time of the last lifetime counter read
+_ext_error = False  # the last ESC!S reported an error: keep asking until it clears
 
 
 def now_iso() -> str:
@@ -237,9 +245,9 @@ def probe_now() -> bool:
     return bool(snapshot().get("reachable"))
 
 
-def _probe_and_merge() -> None:
+def _probe_and_merge(detail: bool = False) -> None:
     try:
-        fields = _probe()
+        fields = _probe(detail)
     except Exception as e:
         logger.error("Status probe failed: %s", e)
         fields = {}
@@ -251,8 +259,11 @@ def request_refresh() -> None:
     _refresh.set()
 
 
-def refresh(wait: float = 0) -> None:
+def refresh(wait: float = 0, detail: bool = True) -> None:
     """Probe the printer and publish.
+
+    `detail` (startup, after a print, on a command) adds ESC!S and the
+    rate-limited lifetime counters; the plain heartbeat sends only ESC!?.
 
     Never interrupts a print: waits up to `wait` seconds for device_lock, and if
     the printer stays busy publishes the last known state instead.
@@ -260,17 +271,17 @@ def refresh(wait: float = 0) -> None:
     acquired = device_lock.acquire(timeout=wait) if wait > 0 else device_lock.acquire(blocking=False)
     if acquired:
         try:
-            _probe_and_merge()
+            _probe_and_merge(detail)
         finally:
             device_lock.release()
     publish()
 
 
-def _probe() -> dict:
+def _probe(detail: bool = False) -> dict:
     printer = runtime.config.printer
     if isinstance(printer, BrotherQlPrinterConfig):
         return _probe_brother(printer)
-    return _probe_tsc(printer)
+    return _probe_tsc(printer, detail)
 
 
 def _probe_brother(printer) -> dict:
@@ -283,6 +294,21 @@ def _probe_brother(printer) -> dict:
     return {"reachable": True, "lastSeen": now_iso(), "flags": flags}
 
 
+def _mark_unsupported(address: str, port: int, name: str, what: str) -> None:
+    """Stop asking `name` -- but only if the printer still answers ESC!?.
+
+    A printer that is hanging stops answering everything; remembering that as
+    "unsupported" would drop the query for good once it recovers.
+    """
+    try:
+        tsc.query_status(address, port, timeout=QUERY_TIMEOUT)
+    except OSError:
+        logger.debug("TSC %s query unanswered and ESC!? too; not marking it unsupported", name)
+        return
+    logger.info("TSC printer doesn't answer %s, not asking again", what)
+    _tsc_unsupported.add(name)
+
+
 def _tsc_setting(address: str, port: int, name: str, app: str, sec: str, key: str) -> str | None:
     if name in _tsc_unsupported:
         return None
@@ -292,8 +318,7 @@ def _tsc_setting(address: str, port: int, name: str, app: str, sec: str, key: st
         logger.debug("TSC %s query failed: %s", name, e)
         return None
     if value is None:
-        logger.info("TSC printer doesn't answer %s query, not asking again", name)
-        _tsc_unsupported.add(name)
+        _mark_unsupported(address, port, name, f"{name} query")
     return value
 
 
@@ -304,8 +329,15 @@ def _to_int(value: str | None) -> int | None:
         return None
 
 
-def _probe_tsc(printer) -> dict:
-    global _tsc_info_done
+def _probe_tsc(printer, detail: bool = False) -> dict:
+    """ESC!? every probe; ESC!S, identity and lifetime counters only when needed.
+
+    ESC!S runs in a detailed probe, when ESC!? reports an error (for the cause)
+    and while the last ESC!S reported one (TC300: an error ESC!? doesn't show).
+    Without it the probe keeps the last warnings. Identity: once per process.
+    Counters: in a detailed probe, at most every COUNTER_INTERVAL.
+    """
+    global _tsc_info_done, _counters_read_at, _ext_error
     address, port = printer.address, printer.port
     try:
         code = tsc.query_status(address, port)
@@ -320,38 +352,39 @@ def _probe_tsc(printer) -> dict:
         fields["serial"] = _tsc_setting(address, port, "serial", "SYSTEM", "INFORMATION", "SERIAL")
         fields["firmware"] = _tsc_setting(address, port, "firmware", "SYSTEM", "INFORMATION", "VERSION")
         _tsc_info_done = True
+        detail = True
 
-    # ESC!S: low warnings, and errors ESC!? misses (TC300: ribbon missing).
-    warnings: list[str] = []
-    if "esc_s" not in _tsc_unsupported:
+    if "esc_s" not in _tsc_unsupported and (detail or code & tsc.STATUS_ERROR_MASK or _ext_error):
         try:
             ext = tsc.query_extended_status(address, port, timeout=QUERY_TIMEOUT)
-            warnings = tsc.warning_flags(ext[1])
-            code |= tsc.extended_error_code(ext)
+            fields["warnings"] = tsc.warning_flags(ext[1])
+            ext_code = tsc.extended_error_code(ext)
+            _ext_error = bool(ext_code)
+            code |= ext_code
         except tsc.ExtendedStatusUnsupported as e:
-            logger.info("TSC printer doesn't answer ESC!S (%s), no paper/ribbon low warnings", e)
-            _tsc_unsupported.add("esc_s")
+            _mark_unsupported(address, port, "esc_s", f"ESC!S ({e}), no paper/ribbon low warnings")
         except OSError as e:
             logger.debug("TSC ESC!S query failed: %s", e)
     fields["flags"] = tsc.status_flags(code)
-    fields["warnings"] = warnings
 
     # Lifetime counters; a failed read keeps the last known value.
-    counters = {}
-    labels_total = _to_int(_tsc_setting(address, port, "labelsTotal", "SYSTEM", "RECORD", "LABEL COUNTER"))
-    if labels_total is not None:
-        counters["labelsTotal"] = labels_total
-    if "mileage" not in _tsc_unsupported:
-        try:
-            mileage = tsc.query_mileage(address, port, timeout=QUERY_TIMEOUT)
-        except OSError:
-            mileage = None
-        if mileage is None:
-            logger.info("TSC printer doesn't answer ~!@ mileage query, not asking again")
-            _tsc_unsupported.add("mileage")
-        else:
-            counters["mileageM"] = mileage
-    fields["counters"] = counters
+    now = time.monotonic()
+    if detail and (_counters_read_at is None or now - _counters_read_at >= COUNTER_INTERVAL):
+        _counters_read_at = now
+        counters = {}
+        labels_total = _to_int(_tsc_setting(address, port, "labelsTotal", "SYSTEM", "RECORD", "LABEL COUNTER"))
+        if labels_total is not None:
+            counters["labelsTotal"] = labels_total
+        if "mileage" not in _tsc_unsupported:
+            try:
+                mileage = tsc.query_mileage(address, port, timeout=QUERY_TIMEOUT)
+            except OSError:
+                mileage = None
+            if mileage is None:
+                _mark_unsupported(address, port, "mileage", "~!@ mileage query")
+            else:
+                counters["mileageM"] = mileage
+        fields["counters"] = counters
     return fields
 
 
@@ -361,9 +394,10 @@ def poll_health(interval: float | None) -> None:
     `interval` None/0 disables the periodic heartbeat; the snapshot is then still
     published at startup, on (re)connect and after prints / commands.
     """
+    detail = True  # startup
     while True:
-        refresh()
-        _refresh.wait(interval or None)
+        refresh(detail=detail)
+        detail = _refresh.wait(interval or None)  # requested (print, reconnect) -> detailed probe
         _refresh.clear()
 
 
