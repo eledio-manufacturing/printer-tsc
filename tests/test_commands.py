@@ -257,3 +257,23 @@ def test_test_print_fails_when_only_esc_s_reports_the_error(client, tsc_config, 
     results = send(client, tsc_config, {"request_id": "nr", "cmd": "test_print"})
     assert results[-1] == {**results[-1], "status": "error", "error": "other_error"}
     assert consumables.snapshot_fields()["counters"] == {"labelsPrinted": 0, "ribbonMm": 0}
+
+
+def test_test_print_size_from_command_wins(client, tsc_config, fake_tsc, print_worker):
+    consumables.add_printed(0, (584, 280))  # last job: 50x25 mm
+    results = send(client, tsc_config, {"request_id": "ts-1", "cmd": "test_print", "width": 880, "height": 280})
+    assert [r["status"] for r in results] == ["received", "ok"]
+    assert b"SIZE 76.2 mm,25.4 mm" in fake_tsc.prints[-1]
+    assert consumables.last_job_size() == (880, 280)  # the new roll's size is now the default
+
+
+def test_test_print_unknown_size_fails_like_a_job(client, tsc_config, fake_tsc, print_worker):
+    results = send(client, tsc_config, {"request_id": "ts-2", "cmd": "test_print", "width": 123, "height": 45})
+    assert results[-1] == {**results[-1], "status": "error", "error": "unsupported_size:123x45"}
+
+
+@pytest.mark.parametrize("extra", [{"width": 880}, {"height": 280}, {"width": "880", "height": 280},
+                                   {"width": 0, "height": 280}, {"width": True, "height": 280}])
+def test_test_print_bad_size_rejected_without_received(client, tsc_config, extra):
+    results = send(client, tsc_config, {"request_id": "ts-3", "cmd": "test_print", **extra})
+    assert len(results) == 1 and results[0]["status"] == "error" and "width and height" in results[0]["error"]

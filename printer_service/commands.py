@@ -1,6 +1,7 @@
 """MSS commands on `<topicName>/cmd`, replies on `<topicName>/result` (MSS printer view spec §8).
 
-Request:  {"request_id": "…", "cmd": "restart" | "test_print" | "refresh_status", "target"?: "service"}
+Request:  {"request_id": "…", "cmd": "restart" | "test_print" | "refresh_status", "target"?: "service",
+           "width"?: px, "height"?: px (test_print label size, both or none)}
 Replies:  {"request_id": "…", "status": "received", "ts": "…"} right after the command is accepted,
           then {"request_id": "…", "status": "ok" | "error", "error": null | "<text>", "ts": "…"}.
 
@@ -35,7 +36,9 @@ RESTART_TIMEOUT = 20.0  # give up waiting for the printer
 RESTART_POLL = 2.0      # probe interval while waiting
 RESTART_GRACE = 6.0     # an answer this early counts only after the printer was seen down
 
-# test_print label size when no job has been printed yet (lastJobSize unknown).
+MAX_TEST_SIZE = 5000  # px, sanity bound for test_print width / height
+
+# test_print label size when neither the command nor a printed job gives one (lastJobSize unknown).
 DEFAULT_TEST_SIZE = {"tsc": (584, 280), "brother_ql": (696, 271)}
 
 
@@ -77,7 +80,19 @@ def parse(raw: bytes) -> tuple[object, str, dict]:
         raise CommandError("missing request_id")
     if cmd not in COMMANDS:
         raise CommandError(f"unknown cmd {cmd!r}", request_id)
+    if cmd == "test_print":
+        _test_print_size(msg, request_id)
     return request_id, cmd, msg
+
+
+def _test_print_size(msg: dict, request_id=None) -> tuple[int, int] | None:
+    """Optional label size of test_print in px (`width` + `height`, both or none)."""
+    width, height = msg.get("width"), msg.get("height")
+    if width is None and height is None:
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool) and 0 < v <= MAX_TEST_SIZE for v in (width, height)):
+        raise CommandError(f"width and height must both be integers 1..{MAX_TEST_SIZE} px", request_id)
+    return width, height
 
 
 def _reply(client, request_id, status_: str, error: str | None = None):
@@ -116,7 +131,7 @@ def _run(client, request_id, cmd: str, msg: dict, received) -> None:
         elif cmd == "restart":
             _restart_printer()
         elif cmd == "test_print":
-            _test_print(request_id)
+            _test_print(request_id, _test_print_size(msg))
         elif cmd == "refresh_status":
             status.refresh(wait=status.REFRESH_WAIT)
     except Exception as e:
@@ -180,10 +195,15 @@ def _restart_service(received) -> None:
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
-def _test_print(request_id) -> None:
-    """Print a service-made label through the normal print path; no printHistory, no confirmPrint."""
+def _test_print(request_id, size: tuple[int, int] | None = None) -> None:
+    """Print a service-made label through the normal print path; no printHistory, no confirmPrint.
+
+    Size: the command's `width` / `height` (MSS knows the loaded label), else the
+    last printed job's, else DEFAULT_TEST_SIZE. An unknown size fails with
+    `unsupported_size:WxH` like a real job.
+    """
     cfg = runtime.config
-    width, height = consumables.last_job_size() or DEFAULT_TEST_SIZE[cfg.printer.type]
+    width, height = size or consumables.last_job_size() or DEFAULT_TEST_SIZE[cfg.printer.type]
     label_img = imaging.text_label(width, height, [
         "TEST",
         cfg.mqtt.topic,
