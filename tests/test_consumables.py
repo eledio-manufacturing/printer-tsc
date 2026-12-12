@@ -1,0 +1,166 @@
+"""Spec §6: service counters, persistence, roll-change detection."""
+import json
+import time
+
+import pytest
+from PIL import Image
+
+from printer_service import consumables, imaging, status, worker
+
+from conftest import TOPIC
+
+
+def _job(w, h, url):
+    img = Image.new("L", (w, h), 255)
+    return {"url": url, "width": w, "height": h, "print_id": None, "msg_rx": {"width": w, "height": h},
+            "image_data": (img, imaging.to_bitmap_bytes(img))}
+
+
+def _wait(cond, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def counters():
+    return consumables.snapshot_fields()["counters"]
+
+
+def test_single_column_counts_label_and_ribbon_per_label(tsc_config, fake_tsc, print_worker):
+    for _ in range(3):
+        print_worker.put(_job(584, 280, "a"))  # SIZE 50 mm,25 mm / GAP 3 mm
+    assert _wait(lambda: counters()["labelsPrinted"] == 3)
+    assert counters() == {"labelsPrinted": 3, "ribbonMm": 3 * 28}
+    assert consumables.snapshot_fields()["lastMedia"] == {"widthMm": 50, "heightMm": 25, "gapMm": 3}
+    assert len(fake_tsc.prints) == 3
+
+
+def test_multi_column_partial_row_counts_blank_cells_and_ribbon_per_row(tsc_config, fake_tsc, print_worker):
+    for i in range(4):
+        print_worker.put(_job(106, 106, f"m{i}"))  # 6-col tape: 4 labels + 2 blank cells
+    assert _wait(lambda: counters()["labelsPrinted"] == 6)
+    time.sleep(0.5)
+    assert counters() == {"labelsPrinted": 6, "ribbonMm": round(9.5 + 2.57)}  # whole row consumed, one row of ribbon
+    assert consumables.snapshot_fields()["lastMedia"] == {"widthMm": 71.95, "heightMm": 9.5, "gapMm": 2.57}
+    assert len(fake_tsc.prints) == 1
+    assert fake_tsc.prints[0].count(b"BITMAP ") == 4  # blank cells aren't printed, just fed
+
+
+def test_failed_print_counts_nothing(tsc_config, fake_tsc, print_worker):
+    fake_tsc.code = 0x04
+    print_worker.put(_job(584, 280, "fail"))
+    assert _wait(lambda: any(r for r in fake_tsc.raw))
+    time.sleep(0.5)
+    assert counters() == {"labelsPrinted": 0, "ribbonMm": 0}
+
+
+def test_print_requests_status_refresh(tsc_config, fake_tsc, print_worker):
+    print_worker.put(_job(584, 280, "r"))
+    assert _wait(status._refresh.is_set)
+
+
+def test_ribbon_fraction_accumulates():
+    for _ in range(10):
+        consumables.add_printed(6, (106, 106), 12.07)
+    assert counters() == {"labelsPrinted": 60, "ribbonMm": 121}  # 120.7 rounded, not 10 * 12
+
+
+def test_persistence_across_restart(monkeypatch):
+    consumables.add_printed(5, (584, 280), 140.0, {"widthMm": 50, "heightMm": 25, "gapMm": 3})
+    consumables.record_media_change("paper_restored")
+    saved = json.loads(consumables.STATE_PATH.read_text())
+    assert saved["labelsPrinted"] == 5 and saved["lastJobSize"] == [584, 280]
+    # simulate a restart: wipe memory, load from disk
+    monkeypatch.setattr(consumables, "_state", {
+        "labelsPrinted": 0, "ribbonMm": 0.0, "lastMediaChange": None, "lastMedia": None, "lastJobSize": None,
+    })
+    consumables.load()
+    fields = consumables.snapshot_fields()
+    assert fields["counters"] == {"labelsPrinted": 5, "ribbonMm": 140}
+    assert fields["lastMediaChange"]["cause"] == "paper_restored"
+    assert fields["lastMedia"] == {"widthMm": 50, "heightMm": 25, "gapMm": 3}
+    assert consumables.last_job_size() == (584, 280)
+    consumables.add_printed(1, (584, 280), 28.0)
+    assert counters()["labelsPrinted"] == 6  # monotonic after restart
+
+
+def test_missing_or_corrupt_state_starts_at_zero():
+    consumables.load()  # no file
+    assert counters() == {"labelsPrinted": 0, "ribbonMm": 0}
+    consumables.STATE_PATH.write_text("{not json")
+    consumables.load()
+    assert counters() == {"labelsPrinted": 0, "ribbonMm": 0}
+
+
+@pytest.mark.parametrize("prev, new, cause", [
+    (["head_opened"], [], "head_closed"),
+    (["out_of_paper"], [], "paper_restored"),
+    (["out_of_ribbon"], [], "ribbon_restored"),
+    (["paper_jam"], [], "paper_jam_cleared"),
+    (["paper_jam", "head_opened"], [], "paper_jam_cleared"),
+    (["out_of_paper", "paper_jam"], [], "paper_restored"),
+    (["out_of_ribbon", "out_of_paper", "head_opened"], [], "ribbon_restored"),  # most specific wins
+    (["out_of_paper", "head_opened"], ["head_opened"], "paper_restored"),
+    (["head_opened"], ["head_opened"], None),
+    ([], ["out_of_paper"], None),
+    (None, [], None),  # first reading after start
+])
+def test_media_change_cause(prev, new, cause):
+    assert consumables.media_change_cause(prev, new) == cause
+
+
+def test_roll_change_from_probes_latest_wins(client, fake_tsc):
+    consumables.add_printed(10, (584, 280), 280.0)
+    fake_tsc.code = 0x04
+    status.refresh()
+    fake_tsc.code = 0x00
+    status.refresh()
+    lmc = client.on(f"{TOPIC}/status")[-1]["lastMediaChange"]
+    assert lmc["cause"] == "paper_restored"
+    assert lmc["counters"] == {"labelsPrinted": 10, "ribbonMm": 280}
+    assert lmc["ts"]
+
+    consumables.add_printed(2, (584, 280), 56.0)
+    fake_tsc.code = 0x01
+    status.refresh()
+    fake_tsc.code = 0x00
+    status.refresh()
+    lmc = client.on(f"{TOPIC}/status")[-1]["lastMediaChange"]
+    assert lmc["cause"] == "head_closed"
+    assert lmc["counters"] == {"labelsPrinted": 12, "ribbonMm": 336}
+    assert json.loads(consumables.STATE_PATH.read_text())["lastMediaChange"] == lmc  # persisted
+
+
+def test_unreachable_reading_does_not_reset_detection(client, fake_tsc, monkeypatch):
+    real_query = status.tsc.query_status
+    down = {"on": False}
+
+    def query(*a, **k):
+        if down["on"]:
+            raise OSError("down")
+        return real_query(*a, **k)
+
+    monkeypatch.setattr(status.tsc, "query_status", query)
+    fake_tsc.code = 0x08
+    status.refresh()
+    down["on"] = True
+    status.refresh()
+    assert client.on(f"{TOPIC}/status")[-1]["reachable"] is False
+    down["on"] = False
+    fake_tsc.code = 0x00
+    status.refresh()
+    assert consumables.snapshot_fields()["lastMediaChange"]["cause"] == "ribbon_restored"
+
+
+def test_default_state_path_next_to_config():
+    """Fresh interpreter: the autouse fixture patches STATE_PATH in this process."""
+    import subprocess
+    import sys
+    code = ("from printer_service import config, consumables; "
+            "print(consumables.STATE_PATH.is_absolute(), consumables.STATE_PATH.parent == config.CONFIG_PATH.parent)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         cwd="/", env={"PYTHONPATH": str(consumables.Path(consumables.__file__).resolve().parents[1])})
+    assert out.stdout.split() == ["True", "True"]

@@ -1,6 +1,9 @@
 import logging
+import re
 import socket
 import time
+
+from printer_service.printers import UnsupportedSizeError
 
 logger = logging.getLogger(__name__)
 
@@ -21,13 +24,29 @@ STATUS_BITS = {
 STATUS_ERROR_MASK = 0x01 | 0x02 | 0x04 | 0x08 | 0x80
 STATUS_PAUSE = 0x10
 
+# Flag keys worst first (MSS Tag severity: danger before info), used to order the
+# comma-joined confirmPrint note and the status snapshot's flags.
+FLAG_ORDER = ["out_of_paper", "out_of_ribbon", "paper_jam", "other_error", "head_opened", "pause", "printing"]
+
+
+def status_flags(code: int, include_printing: bool = True) -> list[str]:
+    """Decode an ESC!? status byte into flag keys, worst first."""
+    names = {name for bit, name in STATUS_BITS.items() if code & bit}
+    if not include_printing:
+        names.discard("printing")
+    return [name for name in FLAG_ORDER if name in names]
+
+
+class BitmapSizeError(ValueError):
+    """Downloaded label image doesn't match the pixel size the job declares (note image_size_mismatch)."""
+
 
 class PrinterStatusError(RuntimeError):
     """Print failed due to a detected printer status, not just a socket error.
 
     Carries the raw status byte so callers can branch on the specific reason
     (out_of_paper vs paper_jam vs head_opened, ...) instead of only knowing
-    "it failed" — e.g. to map to a dedicated confirmPrint status code later.
+    "it failed" — mapped to the normalized confirmPrint note by worker.failure_note.
     """
 
     def __init__(self, code: int, phase: str):
@@ -114,6 +133,25 @@ def select_print_command(data):
         f"DENSITY 13\r\nSPEED 1\r\nSIZE {size}\r\nGAP {gap}\r\nCLS\r\n"
         f"BITMAP {x},{y},{(width + 7) // 8},{height},0,"
     )
+
+
+def _mm(value: str) -> float | int:
+    num = float(value)
+    return int(num) if num.is_integer() else num
+
+
+def media_of(size: str, gap: str) -> dict:
+    """TSPL SIZE / GAP arguments ("50 mm,25 mm", "3 mm,0") -> lastMedia dict in mm."""
+    width, height = (re.match(r"\s*([\d.]+)", part).group(1) for part in size.split(","))
+    gap_mm = re.match(r"\s*([\d.]+)", gap).group(1)
+    return {"widthMm": _mm(width), "heightMm": _mm(height), "gapMm": _mm(gap_mm)}
+
+
+def media_of_command(cmd_prefix: str) -> dict:
+    """lastMedia dict from a select_print_command() prefix."""
+    size = re.search(r"SIZE ([^\r\n]+)", cmd_prefix).group(1)
+    gap = re.search(r"GAP ([^\r\n]+)", cmd_prefix).group(1)
+    return media_of(size, gap)
 
 
 def describe_status(code: int) -> str:
@@ -207,6 +245,9 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
         # the poll and confirm silently. Keep polling: the operator may resume in time.
         if not (code & (0x20 | STATUS_PAUSE)):
             break
+    # TC300 (fw 2.13) with the ribbon missing: ESC!? stays 0x00 while the
+    # printer is in error and prints nothing; only ESC!S reports it.
+    code |= _extended_errors(address, port)
     if code & STATUS_ERROR_MASK:
         raise PrinterStatusError(code, "post_print")
     if code & 0x20:
@@ -217,27 +258,145 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
         logger.warning("TSC printer paused after job sent; label confirmed, prints on resume")
 
 
-def poll_health(address: str, port: int, interval: float = 60.0) -> None:
-    """Background loop logging printer status changes, independent of print jobs.
+# ESC!S status byte #2 (warning) bits, firmware A2.08 EZD+ only.
+WARNING_BITS = {
+    0x01: "paper_low",
+    0x02: "ribbon_low",
+}
 
-    TODO: log-only means status changes are only visible to someone tailing the
-    log file — no live sink. Wire up a real notification path once one exists
-    (e.g. MQTT publish to a status topic on the already-open broker connection,
-    or POST to an MSS endpoint if one gets added).
+
+def warning_flags(byte2: int) -> list[str]:
+    return [name for bit, name in WARNING_BITS.items() if byte2 & bit]
+
+
+# ESC!S byte #4 (error) bits as ESC!? bits: A paper empty, B paper jam,
+# D ribbon empty, H ribbon jam, ` (0x60) print head open.
+EXT_ERROR4_BITS = {0x01: 0x04, 0x02: 0x02, 0x04: 0x08, 0x08: 0x08, 0x20: 0x01}
+EXT_MESSAGE_ERROR = 0x45  # byte #1 "E": printer error
+ESC_S_TIMEOUT = 0.5
+
+_esc_s_unsupported = False  # set once the firmware gave no valid ESC!S reply
+
+
+class ExtendedStatusUnsupported(OSError):
+    """The printer answered ESC!S with nothing valid (firmware before V6.29 EZ)."""
+
+
+def extended_error_code(ext: bytes) -> int:
+    """Errors of the 4 ESC!S status bytes as an ESC!? code (0 = no error).
+
+    Byte #3 errors (head / motor overheat, head error, cutter jam, memory) and
+    an "E" message without a cause (TC300 fw 2.13 with the ribbon missing)
+    map to other_error (0x80).
     """
-    last = None
-    while True:
+    message, _warning, error3, error4 = ext
+    code = 0
+    for bit, status_bit in EXT_ERROR4_BITS.items():
+        if error4 & bit:
+            code |= status_bit
+    if error3 & 0x3F:
+        code |= 0x80
+    if message == EXT_MESSAGE_ERROR and not code:
+        code |= 0x80
+    return code
+
+
+def _extended_errors(address: str, port: int) -> int:
+    """ESC!S errors as an ESC!? code; 0 when unknown (no reply, unsupported firmware)."""
+    global _esc_s_unsupported
+    if _esc_s_unsupported:
+        return 0
+    try:
+        return extended_error_code(query_extended_status(address, port, timeout=ESC_S_TIMEOUT))
+    except ExtendedStatusUnsupported as e:
+        logger.info("TSC printer doesn't answer ESC!S (%s), print errors from ESC!? only", e)
+        _esc_s_unsupported = True
+    except OSError:
+        pass
+    return 0
+
+
+def _read_line(s: socket.socket, terminators: bytes = b"\r\n", limit: int = 256) -> bytes:
+    """Read until a terminator byte, EOF, timeout or `limit` bytes; return what arrived."""
+    buf = b""
+    try:
+        while len(buf) < limit:
+            chunk = s.recv(1)
+            if not chunk or chunk in terminators:
+                break
+            buf += chunk
+    except socket.timeout:
+        pass
+    return buf
+
+
+def _query(address: str, port: int, cmd: bytes, timeout: float, reader) -> bytes:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((address, port))
+        s.sendall(cmd)
+        return reader(s)
+    finally:
+        s.close()
+
+
+def query_extended_status(address: str, port: int, timeout: float = 2.0) -> bytes:
+    """ESC!S: returns the 4 status bytes (message, warning, error, error).
+
+    Reply is <STX>[4 bytes]<ETX><CR><LF>. Raises OSError when the firmware doesn't
+    answer (ESC!S needs V6.29 EZ+).
+    """
+    def reader(s):
+        data = b""
         try:
-            code = query_status(address, port)
-            if code != last:
-                level = logger.warning if code & STATUS_ERROR_MASK else logger.info
-                level("TSC printer status: %s", describe_status(code))
-                last = code
-        except OSError as e:
-            if last != "unreachable":
-                logger.warning("TSC printer unreachable: %s", e)
-                last = "unreachable"
-        time.sleep(interval)
+            while len(data) < 8:
+                chunk = s.recv(8 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass
+        return data
+
+    data = _query(address, port, b"\x1b!S", timeout, reader)
+    start = data.find(b"\x02")
+    if start < 0 or len(data) < start + 6 or data[start + 5] != 0x03:
+        raise ExtendedStatusUnsupported(f"invalid ESC!S reply {data!r}")
+    return data[start + 1:start + 5]
+
+
+def restart(address: str, port: int, timeout: float = 2.0) -> None:
+    """ESC!C: restart the printer without running AUTO.BAS (V5.23 EZ+).
+
+    Never ESC!R -- it deletes files downloaded to printer memory.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((address, port))
+        s.sendall(b"\x1b!C")
+    finally:
+        s.close()
+
+
+def query_setting(address: str, port: int, app: str, sec: str, key: str, timeout: float = 2.0) -> str | None:
+    """OUT GETSETTING$(app, sec, key): GETSETTING$ only returns data when wrapped in OUT.
+
+    Returns None when the printer sends nothing back (unsupported key / old firmware).
+    """
+    cmd = f'OUT "";GETSETTING$("{app}","{sec}","{key}")\r\n'.encode()
+    value = _query(address, port, cmd, timeout, _read_line).decode(errors="replace").strip()
+    return value or None
+
+
+def query_mileage(address: str, port: int, timeout: float = 2.0) -> int | None:
+    """~!@: integer part of the printer's lifetime mileage, terminated by 0x0D."""
+    value = _query(address, port, b"~!@", timeout, _read_line).decode(errors="replace").strip()
+    try:
+        return int(float(value))
+    except ValueError:
+        return None
 
 
 def _check_bitmap_size(bitmap: bytes, width: int, height: int) -> None:
@@ -247,7 +406,7 @@ def _check_bitmap_size(bitmap: bytes, width: int, height: int) -> None:
     # parsing leftover pixels as commands (too long).
     expected = bitmap_byte_count(width, height)
     if len(bitmap) != expected:
-        raise ValueError(
+        raise BitmapSizeError(
             f"Image does not match label size {width}x{height} px "
             f"(bitmap {len(bitmap)} B, expected {expected} B)"
         )
@@ -256,7 +415,7 @@ def _check_bitmap_size(bitmap: bytes, width: int, height: int) -> None:
 def print_batch(address: str, port: int, msg_rx: dict, tsc_bitmap: bytes, count: int, on_printed=None) -> None:
     cmd_prefix = select_print_command(msg_rx)
     if not cmd_prefix:
-        raise ValueError(f"No TSC command for dimensions {msg_rx.get('width')}x{msg_rx.get('height')}")
+        raise UnsupportedSizeError(msg_rx.get('width'), msg_rx.get('height'), "TSC")
     _check_bitmap_size(tsc_bitmap, int(msg_rx['width']), int(msg_rx['height']))
     # One PRINT 1,1 job per label (own status verification) instead of a single
     # PRINT 1,count job, so a jam partway through leaves earlier labels confirmed
@@ -275,7 +434,7 @@ def print_multi_column(address: str, port: int, images: list, bitmaps: list, mc_
     # would desync the printer's parser (see _check_bitmap_size).
     for img, bmp in zip(images, bitmaps):
         if img.size != (label_w, label_h):
-            raise ValueError(f"Multi-column images differ in size: {img.size} vs {(label_w, label_h)}")
+            raise BitmapSizeError(f"Multi-column images differ in size: {img.size} vs {(label_w, label_h)}")
         _check_bitmap_size(bmp, label_w, label_h)
     pitch = label_w + mc_cfg['gap_px']
 

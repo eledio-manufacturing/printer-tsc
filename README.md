@@ -9,6 +9,7 @@ See [DOCUMENTATION.md](DOCUMENTATION.md) for a detailed explanation of how the s
 ```bash
 uv sync
 uv run main.py
+uv run pytest    # tests, no printer or broker needed
 ```
 
 ## Configuration
@@ -21,7 +22,7 @@ printer:
   type: tsc
   address: 192.168.1.1
   port: 9100
-  health_poll_interval: 60  # seconds between background status polls; default 60, set 0 to disable
+  health_poll_interval: 60  # seconds between status probes / <topic>/status heartbeats; default 60, set 0 to disable
 ```
 
 ### Brother QL Printer
@@ -42,6 +43,22 @@ logging:
   max_bytes: 1048576   # rotate at 1MB
   backup_count: 5      # keep 5 rotated files
 ```
+
+## MQTT topics
+
+All derived from `mqtt.topic` (spec `doc/MSS_PRINTER_VIEW_DATA.md`):
+
+| Topic | Direction | Content |
+|---|---|---|
+| `<topic>` | in | print jobs `{url, width, height, printHistoryId}` |
+| `<topic>/status` | out, retained, QoS 1 | printer status snapshot (heartbeat every `health_poll_interval`, Brother 60 s) |
+| `<topic>/service` | out, retained, QoS 1 | `serviceOnline: true` on connect, `false` on shutdown and as Last Will |
+| `<topic>/cmd` | in, QoS 1 | MSS commands `{request_id, cmd: restart\|test_print\|refresh_status, target?}` |
+| `<topic>/result` | out, QoS 1 | command replies `{request_id, status: received\|ok\|error, error, ts}` |
+
+## State file
+
+The service keeps its consumable counters (labels printed, ribbon used, last roll change) and the last known printer facts (last seen, lifetime counters, identity) in `config/state.json`, next to `config.yaml`. Keep it across deployments: deleting it restarts the counters at 0 and breaks the roll estimates in MSS.
 
 ## Change of printer name
 * in the `config.yaml` (usually in the `/srv/printer/config/config.yaml`) edit mqtt topic

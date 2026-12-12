@@ -5,9 +5,9 @@ from urllib.parse import quote_plus
 
 import requests
 
-from printer_service import imaging, runtime, test_preview
+from printer_service import consumables, imaging, runtime, status, test_preview
 from printer_service.config import BrotherQlPrinterConfig, TscPrinterConfig
-from printer_service.printers import brother, tsc
+from printer_service.printers import UnsupportedSizeError, brother, device_lock, tsc
 
 logger = logging.getLogger(__name__)
 
@@ -16,22 +16,32 @@ BATCH_WINDOW = 2
 
 print_queue: queue.Queue = queue.Queue()
 
-# MSS /api/confirmPrint only knows status 1 (ok) / 2 (error) today. When it grows
-# dedicated codes per failure reason, map the tsc.STATUS_BITS name here instead of
-# collapsing every failure to 2 — e.g. {"out_of_paper": 3, "paper_jam": 4, ...}.
-TSC_FAILURE_STATUS: dict[str, int] = {}
 
 # (connect, read) seconds for confirmPrint. Without it a hung MSS blocks the print
 # worker (or the MQTT loop, for fetch failures) forever.
 CONFIRM_TIMEOUT = (5, 15)
 
 
-def _confirm_status_for(e: Exception) -> int:
+def failure_note(e: Exception) -> str:
+    """Normalize a print failure to the confirmPrint `note` key (spec §7).
+
+    Keys reuse the status snapshot's flag names so MSS needs one translation map.
+    Raw exception detail is logged by the caller, never sent.
+    """
     if isinstance(e, tsc.PrinterStatusError):
-        for bit, name in tsc.STATUS_BITS.items():
-            if e.code & bit and name in TSC_FAILURE_STATUS:
-                return TSC_FAILURE_STATUS[name]
-    return 2
+        return ",".join(tsc.status_flags(e.code, include_printing=False)) or "other_error"
+    if isinstance(e, brother.BrotherStatusError):
+        flags, turned_off = brother.error_flags(e.errors)
+        if turned_off or not e.errors:
+            flags = ["unreachable"] + flags
+        return ",".join(flags) or "other_error"
+    if isinstance(e, UnsupportedSizeError):
+        return f"unsupported_size:{e.width}x{e.height}"
+    if isinstance(e, tsc.BitmapSizeError):
+        return "image_size_mismatch"
+    if isinstance(e, OSError):  # socket errors/timeouts, no status reply, USBError
+        return "unreachable"
+    return "other_error"
 
 
 def confirm_all(print_ids: list, status: int, note: str | None = None) -> None:
@@ -54,6 +64,16 @@ def confirm_all(print_ids: list, status: int, note: str | None = None) -> None:
                 logger.error("confirmPrint failed for id=%s status=%d: %s", pid, status, e)
 
 
+def _notify(jobs: list, error: Exception | None) -> None:
+    """Call each job's optional on_done(error) once (service-made jobs, e.g. test_print)."""
+    seen = set()
+    for j in jobs:
+        on_done = j.get('on_done')
+        if on_done and id(j) not in seen:
+            seen.add(id(j))
+            on_done(error)
+
+
 def _print_batch(batch: list) -> None:
     job = batch[0]
     count = len(batch)
@@ -69,6 +89,7 @@ def _print_batch(batch: list) -> None:
         test_preview.show_test_window(label_img, title)
         logger.info("TEST MODE: displayed %s", title)
         confirm_all(print_ids, status=1)
+        _notify(batch, None)
         return
 
     if isinstance(cfg.printer, BrotherQlPrinterConfig):
@@ -81,36 +102,49 @@ def _print_batch(batch: list) -> None:
         def _on_printed(i: int) -> None:
             nonlocal confirmed
             logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
+            consumables.add_printed(1, (job['width'], job['height']))
             confirm_all([print_ids[i]], status=1)
             confirmed = i + 1
 
         try:
-            brother.print_labels(label_img, count, cfg.printer.model, cfg.printer.identifier, on_printed=_on_printed)
+            with device_lock:
+                brother.print_labels(label_img, count, cfg.printer.model, cfg.printer.identifier, on_printed=_on_printed)
             logger.info("Batch complete: %d/%d labels printed (url=%s)", confirmed, count, job['url'])
+            _notify(batch, None)
         except Exception as e:
             logger.error(
                 "Error printing to Brother QL after %d/%d labels (url=%s): %s",
                 confirmed, count, job['url'], e,
             )
-            confirm_all(print_ids[confirmed:], status=2, note=str(e))
+            confirm_all(print_ids[confirmed:], status=2, note=failure_note(e))
+            _notify(batch[:confirmed], None)
+            _notify(batch[confirmed:], e)
     else:
         confirmed = 0
+        cmd_prefix = tsc.select_print_command(job['msg_rx'])
+        media = tsc.media_of_command(cmd_prefix) if cmd_prefix else None
 
         def _on_printed(i: int) -> None:
             nonlocal confirmed
             logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
+            # Single-column: one label per row -> ribbon advances label height + gap.
+            consumables.add_printed(1, (job['width'], job['height']), media['heightMm'] + media['gapMm'], media)
             confirm_all([print_ids[i]], status=1)
             confirmed = i + 1
 
         try:
-            tsc.print_batch(cfg.printer.address, cfg.printer.port, job['msg_rx'], tsc_bitmap, count, on_printed=_on_printed)
+            with device_lock:
+                tsc.print_batch(cfg.printer.address, cfg.printer.port, job['msg_rx'], tsc_bitmap, count, on_printed=_on_printed)
             logger.info("Batch complete: %d/%d labels printed (url=%s)", confirmed, count, job['url'])
+            _notify(batch, None)
         except Exception as e:
             logger.error(
                 "Error printing to TSC after %d/%d labels (url=%s): %s",
                 confirmed, count, job['url'], e,
             )
-            confirm_all(print_ids[confirmed:], status=_confirm_status_for(e), note=str(e))
+            confirm_all(print_ids[confirmed:], status=2, note=failure_note(e))
+            _notify(batch[:confirmed], None)
+            _notify(batch[confirmed:], e)
 
 
 def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
@@ -137,17 +171,25 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
             composite_img.save(out_path)
             logger.info("TEST MODE: saved composite to %s", out_path)
             confirm_all(print_ids, status=1)
+            _notify(jobs, None)
             return
 
         bitmaps = [imaging.to_bitmap_bytes(img) for img in images] if margin_px \
             else [j['image_data'][1] for j in jobs]
 
-        tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
+        with device_lock:
+            tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
+        # The whole die-cut row feeds out: every column is a consumed label, blank
+        # (unused) cells of a partial row included; the row uses ribbon once.
+        media = tsc.media_of(mc_cfg['tspl_size'], mc_cfg['tspl_gap'])
+        consumables.add_printed(mc_cfg['cols'], (jobs[0]['width'], jobs[0]['height']), media['heightMm'] + media['gapMm'], media)
         logger.info("Multi-column print OK: %d labels, print_ids=%s", len(print_ids), print_ids)
         confirm_all(print_ids, status=1)
+        _notify(jobs, None)
     except Exception as e:
         logger.error("Error printing multi-column to TSC (print_ids=%s): %s", print_ids, e)
-        confirm_all(print_ids, status=_confirm_status_for(e), note=str(e))
+        confirm_all(print_ids, status=2, note=failure_note(e))
+        _notify(jobs, e)
 
 
 def _multi_column_cfg(width: int, height: int) -> dict | None:
@@ -220,5 +262,8 @@ def print_worker() -> None:
                     groups.setdefault(next_key, []).append(next_job)
                 for batch in groups.values():
                     _print_batch(batch)
+            # Printer state (flags, lifetime counters) likely changed -- probe and
+            # publish the status snapshot now instead of at the next heartbeat.
+            status.request_refresh()
         except Exception as e:
             logger.error("Print worker unhandled error: %s", e)

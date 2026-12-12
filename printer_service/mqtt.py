@@ -1,12 +1,20 @@
 import json
 import logging
+import threading
 
-from printer_service import worker
+from printer_service import commands, status, worker
 from printer_service.cache import cache_get, cache_set
 from printer_service.config import AppConfig
 from printer_service.imaging import fetch_image
 
 logger = logging.getLogger(__name__)
+
+# After a reconnect paho replays QoS 1 messages still in flight from before the
+# disconnect, right after on_connect returns. Publish the fresh status snapshot
+# this long after connecting, so it is the last (retained) one on <topic>/status.
+RECONNECT_STATUS_DELAY = 1.0
+
+_connected = False  # paho can report one disconnect through several paths
 
 
 def message_handle(client, config: AppConfig, message):
@@ -43,7 +51,7 @@ def _handle_message(config: AppConfig, message) -> None:
             cache_set(key, image_data)
         except Exception as e:
             logger.error("Failed to fetch/convert image %s: %s", url, e)
-            worker.confirm_all([print_id], status=2, note=str(e))
+            worker.confirm_all([print_id], status=2, note="image_fetch_failed")
             return
     else:
         logger.debug("Cache hit for %s %dx%d", url, width, height)
@@ -59,15 +67,26 @@ def _handle_message(config: AppConfig, message) -> None:
 
 
 def on_connect(client, obj: AppConfig, connect_flags, reason_code, properties):
+    global _connected
     if reason_code.value == 0:
+        _connected = True
         logger.info("MQTT: connected")
-        client.subscribe(obj.mqtt.topic)
+        # Print topic subscribed exactly, so <topic>/cmd needs its own subscription.
+        client.subscribe([(obj.mqtt.topic, 0), (commands.cmd_topic(obj.mqtt.topic), 1)])
+        # Overwrites a Last Will the broker may have published for a previous connection.
+        status.publish_service(online=True)
+        # Not published inline: paho's replay of in-flight messages would land after it.
+        timer = threading.Timer(RECONNECT_STATUS_DELAY, status.request_refresh)
+        timer.daemon = True
+        timer.start()
     else:
         logger.error("MQTT: connection failed (reason %s)", reason_code)
 
 
 def on_disconnect(client, obj, disconnect_flags, reason_code, properties):
-    if reason_code.value != 0:
+    global _connected
+    was_connected, _connected = _connected, False
+    if reason_code.value != 0 and was_connected:
         logger.warning("MQTT: unexpected disconnect, will reconnect automatically")
 
 
