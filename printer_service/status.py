@@ -64,9 +64,14 @@ _probed = False  # a probe result was merged since startup (logs an unreachable 
 _restarting = False  # a restart command is waiting for the printer to come back (flag `restarting`)
 
 # TSC capability memory: queries that never answered aren't retried on every
-# probe (each costs a socket timeout while holding device_lock).
+# probe (each costs a socket timeout while holding device_lock). A query is
+# given up only after UNSUPPORTED_AFTER misses in a row while ESC!? answers:
+# tsc_03 once missed MODEL right after a print / service switch.
+UNSUPPORTED_AFTER = 3
 _tsc_unsupported: set[str] = set()
-_tsc_info_done = False
+_tsc_misses: dict[str, int] = {}
+_tsc_info_done = False  # the printer answered since startup (first answer -> detailed probe)
+_tsc_identity_read: set[str] = set()  # identity values read in this process
 _counters_read_at: float | None = None  # monotonic time of the last lifetime counter read
 _ext_error = False  # the last ESC!S reported an error: keep asking until it clears
 
@@ -295,18 +300,27 @@ def _probe_brother(printer) -> dict:
 
 
 def _mark_unsupported(address: str, port: int, name: str, what: str) -> None:
-    """Stop asking `name` -- but only if the printer still answers ESC!?.
+    """Count a miss of `name`; stop asking after UNSUPPORTED_AFTER in a row.
 
-    A printer that is hanging stops answering everything; remembering that as
-    "unsupported" would drop the query for good once it recovers.
+    A miss counts only if the printer still answers ESC!?: a hanging printer
+    stops answering everything, and remembering that as "unsupported" would
+    drop the query for good once it recovers.
     """
     try:
         tsc.query_status(address, port, timeout=QUERY_TIMEOUT)
     except OSError:
-        logger.debug("TSC %s query unanswered and ESC!? too; not marking it unsupported", name)
+        logger.debug("TSC %s query unanswered and ESC!? too; not counted", name)
+        return
+    _tsc_misses[name] = _tsc_misses.get(name, 0) + 1
+    if _tsc_misses[name] < UNSUPPORTED_AFTER:
+        logger.debug("TSC printer didn't answer %s (%d/%d)", what, _tsc_misses[name], UNSUPPORTED_AFTER)
         return
     logger.info("TSC printer doesn't answer %s, not asking again", what)
     _tsc_unsupported.add(name)
+
+
+def _answered(name: str) -> None:
+    _tsc_misses.pop(name, None)
 
 
 def _tsc_setting(address: str, port: int, name: str, app: str, sec: str, key: str) -> str | None:
@@ -319,6 +333,8 @@ def _tsc_setting(address: str, port: int, name: str, app: str, sec: str, key: st
         return None
     if value is None:
         _mark_unsupported(address, port, name, f"{name} query")
+    else:
+        _answered(name)
     return value
 
 
@@ -334,7 +350,7 @@ def _probe_tsc(printer, detail: bool = False) -> dict:
 
     ESC!S runs in a detailed probe, when ESC!? reports an error (for the cause)
     and while the last ESC!S reported one (TC300: an error ESC!? doesn't show).
-    Without it the probe keeps the last warnings. Identity: once per process.
+    Without it the probe keeps the last warnings. Identity: in detailed probes until read.
     Counters: in a detailed probe, at most every COUNTER_INTERVAL.
     """
     global _tsc_info_done, _counters_read_at, _ext_error
@@ -347,17 +363,24 @@ def _probe_tsc(printer, detail: bool = False) -> dict:
 
     fields: dict = {"reachable": True, "lastSeen": now_iso(), "statusCode": code}
 
-    if not _tsc_info_done:  # once per process, first time the printer answers
-        fields["model"] = _tsc_setting(address, port, "model", "SYSTEM", "INFORMATION", "MODEL")
-        fields["serial"] = _tsc_setting(address, port, "serial", "SYSTEM", "INFORMATION", "SERIAL")
-        fields["firmware"] = _tsc_setting(address, port, "firmware", "SYSTEM", "INFORMATION", "VERSION")
+    if not _tsc_info_done:  # first answer since startup
         _tsc_info_done = True
         detail = True
+    if detail:
+        # Identity until each value is read once (or given up); a miss keeps
+        # the last known value instead of publishing null.
+        for name, key in (("model", "MODEL"), ("serial", "SERIAL"), ("firmware", "VERSION")):
+            if name not in _tsc_identity_read:
+                value = _tsc_setting(address, port, name, "SYSTEM", "INFORMATION", key)
+                if value is not None:
+                    fields[name] = value
+                    _tsc_identity_read.add(name)
 
     if "esc_s" not in _tsc_unsupported and (detail or code & tsc.STATUS_ERROR_MASK or _ext_error):
         try:
             ext = tsc.query_extended_status(address, port, timeout=QUERY_TIMEOUT)
             fields["warnings"] = tsc.warning_flags(ext[1])
+            _answered("esc_s")
             ext_code = tsc.extended_error_code(ext)
             _ext_error = bool(ext_code)
             code |= ext_code
@@ -383,6 +406,7 @@ def _probe_tsc(printer, detail: bool = False) -> dict:
             if mileage is None:
                 _mark_unsupported(address, port, "mileage", "~!@ mileage query")
             else:
+                _answered("mileage")
                 counters["mileageM"] = mileage
         fields["counters"] = counters
     return fields

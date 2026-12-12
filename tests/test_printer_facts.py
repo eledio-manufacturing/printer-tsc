@@ -16,6 +16,7 @@ def restart(monkeypatch):
     monkeypatch.setattr(consumables, "_state", consumables._default_state())
     monkeypatch.setattr(consumables, "_saved_last_seen", None)
     monkeypatch.setattr(status, "_tsc_info_done", False)
+    monkeypatch.setattr(status, "_tsc_identity_read", set())
     monkeypatch.setattr(status, "_probed", False)
     monkeypatch.setattr(status, "_last_flags", None)
     consumables.load()
@@ -97,3 +98,23 @@ def test_old_state_file_without_printer_facts_loads(tsc_config, monkeypatch):
     assert consumables.printer_facts() == dict.fromkeys(consumables.PRINTER_FACTS)
     snap = status.initial_snapshot(tsc_config)
     assert snap["lastSeen"] is None and snap["counters"]["labelsTotal"] is None and snap["model"] is None
+
+
+def test_identity_miss_keeps_last_known_and_retries(client, fake_tsc, tsc_config, monkeypatch):
+    status.refresh()
+    restart(monkeypatch)
+    status.init(FakeClient(), tsc_config)
+    del fake_tsc.settings["MODEL"]  # tsc_03: MODEL unanswered once right after a service switch
+    status.refresh()
+    assert status.snapshot()["model"] == "TC300" and saved()["model"] == "TC300"  # not wiped to null
+    assert "model" not in status._tsc_unsupported
+    fake_tsc.settings["MODEL"] = "TC310"
+    status.refresh()  # next detailed probe asks again
+    assert status.snapshot()["model"] == "TC310"
+
+
+def test_identity_given_up_after_repeated_misses(client, fake_tsc):
+    del fake_tsc.settings["SERIAL"]  # TC300 never answers SERIAL
+    for _ in range(status.UNSUPPORTED_AFTER):
+        status.refresh()
+    assert "serial" in status._tsc_unsupported
