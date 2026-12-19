@@ -11,6 +11,10 @@ from brother_ql.raster import BrotherQLRaster
 from printer_service.printers import UnsupportedSizeError
 
 logger = logging.getLogger(__name__)
+# brother_ql logs every status request at INFO ("Sending instructions to the
+# printer. Total: 403 bytes."): with the 60 s status heartbeat that is ~1440
+# lines a day on the Pi's SD card. Its warnings and errors still come through.
+logging.getLogger("brother_ql").setLevel(logging.WARNING)
 
 
 # brother_ql error strings (brother_ql/reader.py RESP_ERROR_INFORMATION_1_DEF / _2_DEF)

@@ -260,3 +260,10 @@ def test_esc_s_errors_reach_flags_when_esc_q_says_normal(client, fake_tsc, ext, 
     status.refresh()
     payload = last_status(client)
     assert payload["statusCode"] == 0 and payload["flags"] == flags
+
+
+def test_brother_ql_info_logs_silenced():
+    import logging
+    from printer_service.printers import brother  # noqa: F401  (sets the level on import)
+    assert not logging.getLogger("brother_ql.backends.helpers").isEnabledFor(logging.INFO)
+    assert logging.getLogger("brother_ql.backends.helpers").isEnabledFor(logging.WARNING)
