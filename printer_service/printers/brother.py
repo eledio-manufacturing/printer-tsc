@@ -35,6 +35,12 @@ ERROR_FLAGS: dict[str, str | None] = {
     "Main unit in use (QL-560/650TD/1050)": "busy",
 }
 
+# Errors the printer reported for the last failed print, until a status query
+# answers again. A QL-810W that failed a print ("No media when printing") blinks
+# red and answers no status query, not even after a USB reset, until the operator
+# fixes it; without this the snapshot would say "unreachable" instead of the cause.
+_print_error_flags: list[str] = []
+
 # Worst first (danger, then warning, then info).
 FLAG_ORDER = ["out_of_paper", "replace_media", "cutter_jam", "communication_error", "other_error", "head_opened", "busy"]
 
@@ -160,13 +166,20 @@ def query_flags(model: str, identifier: str) -> tuple[bool, list[str]] | None:
             except BrotherQLError as e:
                 if attempt:
                     logger.debug("Brother status query failed after reset: %s", e)
+                    if _print_error_flags:  # on USB, silent since a failed print: still in that error
+                        return True, list(_print_error_flags)
                     return False, []
                 if not reset_usb(identifier):
                     return False, []
     except Exception as e:  # USBError, no libusb backend, device vanished mid-query
         logger.debug("Brother status query failed: %s", e)
         return False, []
+    _print_error_flags.clear()
     flags, turned_off = error_flags(result['errors'])
+    if not result['errors'] and result.get('media_type') == 'No media':
+        # QL-810W with the roll taken out and the cover closed reports no error
+        # until a print fails; only the media fields show it.
+        flags = ["out_of_paper"]
     return not turned_off, flags
 
 
@@ -199,6 +212,7 @@ def print_labels(label_img: Image.Image, count: int, model: str, identifier: str
             else:
                 errors = (result.get('printer_state') or {}).get('errors')
                 if errors:
+                    _print_error_flags[:] = error_flags(errors)[0] or ["other_error"]
                     raise BrotherStatusError(errors)
                 raise RuntimeError(
                     f"Label {i + 1}/{count} did not confirm printing (printer_state={result['printer_state']})"

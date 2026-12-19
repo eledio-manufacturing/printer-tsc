@@ -3,6 +3,7 @@ import threading
 import time
 
 import pytest
+from PIL import Image
 
 from printer_service import status
 from printer_service.printers import device_lock
@@ -228,6 +229,36 @@ def test_brother_query_flags(monkeypatch, errors, expected):
     monkeypatch.setattr(brother.usb.core, "find", lambda **kw: object())
     monkeypatch.setattr(brother, "query_status", lambda **kw: ({"errors": errors}, b""))
     assert brother.query_flags("QL-500", "usb://0x04f9:0x2015") == expected
+
+
+def test_brother_idle_without_roll_is_out_of_paper(monkeypatch):
+    from printer_service.printers import brother
+    monkeypatch.setattr(brother.usb.core, "find", lambda **kw: object())
+    monkeypatch.setattr(brother, "query_status", lambda **kw: ({"errors": [], "media_type": "No media"}, b""))
+    assert brother.query_flags("QL-810W", "usb://0x04f9:0x209c") == (True, ["out_of_paper"])
+
+
+def test_brother_silent_after_failed_print_keeps_the_print_error(monkeypatch):
+    from brother_ql.exceptions import BrotherQLError
+    from printer_service.printers import brother
+    monkeypatch.setattr(brother, "_print_error_flags", [])
+    monkeypatch.setattr(brother.usb.core, "find", lambda **kw: object())
+    monkeypatch.setattr(brother, "reset_usb", lambda ident: True)
+    monkeypatch.setattr(brother, "check_status", lambda model, ident: None)
+    monkeypatch.setattr(brother, "convert", lambda *a, **k: b"")
+    monkeypatch.setattr(brother, "send", lambda *a, **k: {
+        "did_print": False, "printer_state": {"errors": ["No media when printing"]}})
+    with pytest.raises(brother.BrotherStatusError):
+        brother.print_labels(Image.new("1", (696, 1109)), 1, "QL-810W", "usb://0x04f9:0x209c")
+
+    def silent(**kw):
+        raise BrotherQLError("Received no data.")
+    monkeypatch.setattr(brother, "query_status", silent)
+    assert brother.query_flags("QL-810W", "usb://0x04f9:0x209c") == (True, ["out_of_paper"])  # not "unreachable"
+    monkeypatch.setattr(brother, "query_status", lambda **kw: ({"errors": [], "media_type": "Die-cut labels"}, b""))
+    assert brother.query_flags("QL-810W", "usb://0x04f9:0x209c") == (True, [])  # fixed: answers again
+    monkeypatch.setattr(brother, "query_status", silent)
+    assert brother.query_flags("QL-810W", "usb://0x04f9:0x209c") == (False, [])  # plain silence: unreachable
 
 
 def test_brother_query_flags_no_device(monkeypatch):

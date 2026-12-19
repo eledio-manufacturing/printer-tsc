@@ -152,6 +152,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(status, "_tsc_info_done", False)
     monkeypatch.setattr(status, "_tsc_identity_read", set())
     monkeypatch.setattr(status, "_tsc_misses", {})
+    from printer_service.printers import brother
+    monkeypatch.setattr(brother, "_print_error_flags", [])
     monkeypatch.setattr(status, "_counters_read_at", None)
     monkeypatch.setattr(status, "_ext_error", False)
     monkeypatch.setattr(status, "COUNTER_INTERVAL", 0.0)

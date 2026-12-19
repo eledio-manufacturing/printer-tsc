@@ -244,6 +244,10 @@ The service normalizes `brother_ql` `errors[]` strings (`brother_ql/reader.py`, 
 | `Main unit in use (QL-560/650TD/1050)` | `busy` |
 | `Fan doesn't work (QL-1050/1060N)`, `System error`, others | `other_error` |
 
+Measured on a QL-810W (USB, `tsc_03` Pi, 2026-12-19):
+- Roll taken out, cover closed: the printer reports **no error** while idle; only `media_type: "No media"` shows it. The service reports that as `out_of_paper`, so the roll change is detected (`paper_restored`) once a roll is back.
+- A print without a roll fails with note `out_of_paper`. After that the printer blinks red and answers no status query (not even after a USB reset) until a roll is inserted and the cover closed; it then recovers by itself. While it is silent but still on USB, the service keeps the failed print's flags with `reachable: true` instead of reporting it unreachable.
+
 ## 6. Consumables
 
 Neither TSC nor Brother QL reports remaining labels or ribbon length. TSC reports only out / low (binary). The view's `n/total` is therefore an estimate (accepted, §11 decision 10):
