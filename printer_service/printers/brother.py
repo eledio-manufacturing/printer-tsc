@@ -133,6 +133,10 @@ def check_status(model: str, identifier: str) -> None:
         return
     if result['errors']:
         raise BrotherStatusError(result['errors'])
+    if result.get('media_type') == 'No media':
+        # QL-810W without a roll reports no error, and a job sent anyway leaves it
+        # blinking red and deaf to status queries -- once only a power cycle helped.
+        raise BrotherStatusError(["No media when printing"])
     logger.debug("Pre-print status OK: phase=%s media=%s", result.get('phase_type'), result.get('media_type'))
 
 

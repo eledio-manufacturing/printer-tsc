@@ -261,6 +261,17 @@ def test_brother_silent_after_failed_print_keeps_the_print_error(monkeypatch):
     assert brother.query_flags("QL-810W", "usb://0x04f9:0x209c") == (False, [])  # plain silence: unreachable
 
 
+def test_brother_print_refused_without_roll(monkeypatch):
+    from printer_service.printers import brother
+    sent = []
+    monkeypatch.setattr(brother, "query_status", lambda **kw: ({"errors": [], "media_type": "No media"}, b""))
+    monkeypatch.setattr(brother, "reset_usb", lambda ident: True)
+    monkeypatch.setattr(brother, "send", lambda *a, **k: sent.append(1))
+    with pytest.raises(brother.BrotherStatusError) as e:
+        brother.print_labels(Image.new("1", (696, 1109)), 1, "QL-810W", "usb://0x04f9:0x209c")
+    assert e.value.errors == ["No media when printing"] and sent == []  # nothing sent: the printer would hang
+
+
 def test_brother_query_flags_no_device(monkeypatch):
     from printer_service.printers import brother
     monkeypatch.setattr(brother.usb.core, "find", lambda **kw: None)

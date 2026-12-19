@@ -246,7 +246,7 @@ The service normalizes `brother_ql` `errors[]` strings (`brother_ql/reader.py`, 
 
 Measured on a QL-810W (USB, `tsc_03` Pi, 2026-12-19):
 - Roll taken out, cover closed: the printer reports **no error** while idle; only `media_type: "No media"` shows it. The service reports that as `out_of_paper`, so the roll change is detected (`paper_restored`) once a roll is back.
-- A print without a roll fails with note `out_of_paper`. After that the printer blinks red and answers no status query (not even after a USB reset) until a roll is inserted and the cover closed; it then recovers by itself. While it is silent but still on USB, the service keeps the failed print's flags with `reachable: true` instead of reporting it unreachable.
+- A job sent without a roll leaves the printer blinking red and answering no status query, even after a USB reset. Once it recovered when the roll was back; once it needed a power cycle. The service therefore does not send a job when the pre-print status says `No media`: the print fails at once with note `out_of_paper`. If the printer still ends up silent after a failed print while it is on USB, the service keeps that print's flags with `reachable: true` instead of reporting it unreachable.
 
 ## 6. Consumables
 
