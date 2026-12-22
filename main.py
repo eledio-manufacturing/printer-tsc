@@ -46,13 +46,30 @@ def _make_shutdown_handler(client, on_stopped=None):
     published explicitly. paho writes it before the queued DISCONNECT;
     waiting for its ack here would block the network loop running in this
     (main) thread.
+
+    The handler itself only sets an event: it runs on the main thread between
+    any two bytecodes, possibly while that thread (the paho loop) holds
+    status._lock or a paho lock, and taking them again there would deadlock
+    until SIGKILL. A shutdown thread does the publish + disconnect.
     """
-    def handler(signum, frame):
-        logger.info("Shutting down (signal %s)", signum)
+    stop = threading.Event()
+    received: list[int] = []
+
+    def shutdown():
+        stop.wait()
+        logger.info("Shutting down (signal %s)", received[0] if received else "?")
         status.publish_service(online=False)
         client.disconnect()
         if on_stopped:
             on_stopped()
+
+    threading.Thread(target=shutdown, name="shutdown", daemon=True).start()
+
+    def handler(signum, frame):
+        if received:  # a second signal may land inside the first one's stop.set()
+            return
+        received.append(signum)
+        stop.set()
     return handler
 
 
