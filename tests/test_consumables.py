@@ -164,3 +164,69 @@ def test_default_state_path_next_to_config():
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          cwd="/", env={"PYTHONPATH": str(consumables.Path(consumables.__file__).resolve().parents[1])})
     assert out.stdout.split() == ["True", "True"]
+
+
+def _record_confirms(monkeypatch):
+    from printer_service.printers import device_lock
+    confirms = []
+    monkeypatch.setattr(worker, "confirm_all", lambda ids, status, note=None: confirms.append(
+        (list(ids), status, note, device_lock.locked())))
+    return confirms
+
+
+def _job_id(w, h, url, pid):
+    return {**_job(w, h, url), "print_id": pid}
+
+
+def test_esc_s_once_per_batch_and_its_error_fails_the_whole_batch(tsc_config, fake_tsc, print_worker, monkeypatch):
+    confirms = _record_confirms(monkeypatch)
+    for i in range(3):
+        print_worker.put(_job_id(584, 280, "b", f"ok{i}"))
+    assert _wait(lambda: confirms)
+    time.sleep(0.2)
+    assert sum(r.count(b"\x1b!S") for r in fake_tsc.raw) == 1  # not one per label
+    assert confirms == [(["ok0", "ok1", "ok2"], 1, None, False)]
+
+    confirms.clear()
+    fake_tsc.ext = b"E@@@"  # TC300 without ribbon: ESC!? 0x00, nothing printed
+    for i in range(3):
+        print_worker.put(_job_id(584, 280, "c", f"nr{i}"))
+    assert _wait(lambda: confirms)
+    assert confirms == [(["nr0", "nr1", "nr2"], 2, "other_error", False)]
+    assert counters()["labelsPrinted"] == 3  # only the first batch counted
+
+
+def test_confirm_and_state_write_outside_device_lock_once_per_batch(tsc_config, fake_tsc, print_worker, monkeypatch):
+    confirms = _record_confirms(monkeypatch)
+    saves = []
+    real_save = consumables._save
+    monkeypatch.setattr(consumables, "_save", lambda: (saves.append(1), real_save()))
+    for i in range(3):
+        print_worker.put(_job_id(584, 280, "s", f"id{i}"))
+    assert _wait(lambda: confirms)
+    assert all(locked is False for *_x, locked in confirms)
+    assert len(saves) == 1 and counters()["labelsPrinted"] == 3
+
+
+def test_counter_failure_never_fails_a_printed_label(tsc_config, fake_tsc, print_worker, monkeypatch):
+    confirms = _record_confirms(monkeypatch)
+    monkeypatch.setattr(consumables, "add_printed", lambda *a, **k: 1 / 0)
+    print_worker.put(_job_id(584, 280, "z", "p1"))
+    assert _wait(lambda: confirms)
+    assert confirms == [(["p1"], 1, None, False)]
+
+
+def test_invalid_state_values_dropped_on_load(caplog):
+    consumables.STATE_PATH.write_text(json.dumps({
+        "labelsPrinted": None, "ribbonMm": "12", "lastJobSize": [584], "lastMedia": {"widthMm": 50},
+        "lastPrinter": {"lastSeen": "yesterday", "model": "TC300", "labelsTotal": "x"},
+    }))
+    consumables.load()
+    assert counters() == {"labelsPrinted": 0, "ribbonMm": 0}
+    assert consumables.last_job_size() is None
+    assert consumables.snapshot_fields()["lastMedia"] == {"widthMm": 50}
+    facts = consumables.printer_facts()
+    assert facts["model"] == "TC300" and facts["lastSeen"] is None and facts["labelsTotal"] is None
+    assert "Ignoring invalid labelsPrinted" in caplog.text
+    consumables.add_printed(1, (584, 280), 28.0)  # used to raise TypeError after the label printed
+    assert counters()["labelsPrinted"] == 1

@@ -61,11 +61,49 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value) -> bool:
+    return (_is_int(value) or isinstance(value, float)) and value == value and value not in (float("inf"), float("-inf"))
+
+
+def _is_iso(value) -> bool:
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+# State file value checks: a hand-edited or damaged value (e.g. "labelsPrinted": null)
+# used to raise in add_printed after a label had printed, reporting it failed.
+_VALID = {
+    "labelsPrinted": lambda v: _is_int(v) and v >= 0,
+    "ribbonMm": lambda v: _is_number(v) and v >= 0,
+    "lastMediaChange": lambda v: v is None or isinstance(v, dict),
+    "lastMedia": lambda v: v is None or isinstance(v, dict),
+    "lastJobSize": lambda v: v is None or (isinstance(v, list) and len(v) == 2 and all(_is_int(x) and x > 0 for x in v)),
+    "lastPrinter": lambda v: v is None or isinstance(v, dict),
+}
+_VALID_FACT = {
+    "lastSeen": lambda v: v is None or _is_iso(v),
+    "labelsTotal": lambda v: v is None or _is_int(v),
+    "mileageM": lambda v: v is None or _is_int(v),
+    "model": lambda v: v is None or isinstance(v, str),
+    "serial": lambda v: v is None or isinstance(v, str),
+    "firmware": lambda v: v is None or isinstance(v, str),
+}
+
+
 def load() -> None:
     global _saved_last_seen
     try:
         with open(STATE_PATH) as f:
             loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("not a JSON object")
     except FileNotFoundError:
         logger.info("No consumables state at %s, counters start at 0", STATE_PATH)
         return
@@ -76,10 +114,20 @@ def load() -> None:
         return
     with _lock:
         for key in _state:
-            if key in loaded:
+            if key not in loaded:
+                continue
+            if _VALID[key](loaded[key]):
                 _state[key] = loaded[key]
+            else:
+                logger.warning("Ignoring invalid %s=%r in %s, using %r", key, loaded[key], STATE_PATH, _state[key])
         # Older state files have no lastPrinter, or one without some keys.
-        _state["lastPrinter"] = {**dict.fromkeys(PRINTER_FACTS), **(_state.get("lastPrinter") or {})}
+        facts = dict.fromkeys(PRINTER_FACTS)
+        for key, value in (_state.get("lastPrinter") or {}).items():
+            if key in _VALID_FACT and not _VALID_FACT[key](value):
+                logger.warning("Ignoring invalid lastPrinter.%s=%r in %s", key, value, STATE_PATH)
+                continue
+            facts[key] = value
+        _state["lastPrinter"] = facts
         _saved_last_seen = _state["lastPrinter"]["lastSeen"]
     logger.info("Consumables state loaded: labelsPrinted=%s ribbonMm=%s", _state["labelsPrinted"], _state["ribbonMm"])
 
