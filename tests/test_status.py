@@ -479,7 +479,11 @@ def test_post_print_esc_s_unanswered(fake_tsc):
     with pytest.raises(tsc.PrinterStatusError):
         tsc.verify_after_print("127.0.0.1", fake_tsc.port)
     tsc._ext_last = b"@@@@"
-    tsc.verify_after_print("127.0.0.1", fake_tsc.port)  # garbled, nothing known: passes (old firmware)
+    with pytest.raises(OSError):  # garbled / silent from a printer that answered ESC!S before: no answer
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+    tsc._ext_last = None
+    tsc._misses.clear()
+    tsc.verify_after_print("127.0.0.1", fake_tsc.port)  # never answered ESC!S: old firmware, passes
     tsc._misses.clear()
     tsc._unsupported.clear()
     fake_tsc.close()

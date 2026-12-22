@@ -400,9 +400,10 @@ def verify_after_print(address: str, port: int) -> None:
     (_fail_unless_esc_q_error).
     An unanswered ESC!S is asked once more; still unanswered, the round fails
     if the last known reading shows an error (PrinterStatusError) or the
-    printer didn't answer at all (OSError -> unreachable). Only an invalid
-    reply without a known error passes (firmware without ESC!S, given up after
-    UNSUPPORTED_AFTER misses). Caller holds device_lock.
+    printer didn't answer at all (OSError -> unreachable). An empty / invalid
+    reply passes only from a printer that never gave a valid ESC!S reply in
+    this process (firmware without ESC!S, given up after UNSUPPORTED_AFTER
+    misses); from one that did, it counts as no answer. Caller holds device_lock.
     """
     if unsupported("esc_s"):
         return
@@ -427,7 +428,9 @@ def verify_after_print(address: str, port: int) -> None:
     if known & STATUS_ERROR_MASK:
         _fail_unless_esc_q_error(known, address, port)
         return
-    if not isinstance(error, ExtendedStatusUnsupported):
+    # query_extended_status turns a silent printer (read timeout) into
+    # ExtendedStatusUnsupported too; a printer that answered ESC!S before has it.
+    if not isinstance(error, ExtendedStatusUnsupported) or _ext_last is not None:
         raise OSError(f"no ESC!S reply after print: {error}")
 
 
