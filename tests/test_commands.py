@@ -76,10 +76,20 @@ def test_refresh_status(client, tsc_config):
 
 
 @pytest.fixture(autouse=True)
+def command_finished():
+    """Let a command still running at the end of a test finish before the next test resets the config."""
+    yield
+    busy = commands._busy
+    if busy.acquire(timeout=5):
+        busy.release()
+
+
+@pytest.fixture(autouse=True)
 def fast_restart(monkeypatch):
     monkeypatch.setattr(commands, "RESTART_POLL", 0.05)
     monkeypatch.setattr(commands, "RESTART_GRACE", 0.2)
     monkeypatch.setattr(commands, "RESTART_TIMEOUT", 1.0)
+    monkeypatch.setattr(commands, "RESTART_PROBE_MAX", 0.05)
 
 
 def test_restart_tsc_sends_esc_c_never_esc_r(client, tsc_config, fake_tsc):
@@ -95,11 +105,11 @@ def _unreachable_then(monkeypatch, down: int | None):
     from printer_service import status
     real, calls = status._probe, []
 
-    def probe(detail=False, fresh=False):
+    def probe(detail=False, **kw):
         calls.append(1)
         if down is None or len(calls) <= down:
             return {"reachable": False, "statusCode": None, "flags": [], "warnings": []}
-        return real(detail, fresh)
+        return real(detail, **kw)
     monkeypatch.setattr(status, "_probe", probe)
 
 
@@ -318,7 +328,7 @@ def test_test_print_size_bound_and_unknown_size_makes_no_image(client, tsc_confi
 def test_timed_out_test_print_never_prints_later(client, tsc_config, fake_tsc, print_worker, monkeypatch):
     monkeypatch.setattr(commands, "TEST_PRINT_WAIT", 0.05)  # gives up within the worker's batching window
     results = send(client, tsc_config, {"request_id": "late", "cmd": "test_print"})
-    assert results[-1]["status"] == "error" and "not finished" in results[-1]["error"]
+    assert results[-1]["status"] == "error" and "not started" in results[-1]["error"]
     time.sleep(1.0)
     assert fake_tsc.prints == []
 
@@ -352,6 +362,9 @@ def test_restart_service_execs_holding_the_printer(client, tsc_config, monkeypat
     time.sleep(0.1)
     assert device_lock.acquire(timeout=1)  # released again because the (fake) exec failed
     device_lock.release()
+    assert commands._busy.acquire(timeout=1)
+    commands._busy.release()
+    time.sleep(0.2)  # let the command thread end (with _Execd) inside this test's warning filter
 
 
 def test_restart_unreachable_printer_reports_key_not_raw_error(client, tsc_config, fake_tsc):
@@ -367,3 +380,41 @@ def test_restart_result_within_the_command_budget(client, tsc_config, monkeypatc
     start = time.monotonic()
     results = send(client, tsc_config, {"request_id": "rt", "cmd": "restart"})
     assert results[-1]["error"] == "restart_timeout" and time.monotonic() - start < 1.5
+
+
+def test_restart_service_busy_while_image_fetched(client, tsc_config):
+    from printer_service import worker
+    with worker.intake():  # mqtt._handle_message fetching an image
+        results = send(client, tsc_config, {"request_id": "sf", "cmd": "restart", "target": "service"}, timeout=1)
+    assert results == [{**results[0], "status": "error", "error": "busy"}]
+
+
+def test_started_test_print_reports_its_real_outcome(client, tsc_config, fake_tsc, print_worker, monkeypatch):
+    from printer_service.printers import tsc
+    monkeypatch.setattr(commands, "TEST_PRINT_WAIT", 0.3)  # starts after the 0.2 s window, prints longer
+    real = tsc.print_batch
+    monkeypatch.setattr(tsc, "print_batch", lambda *a, **k: (time.sleep(0.6), real(*a, **k))[1])
+    results = send(client, tsc_config, {"request_id": "slow", "cmd": "test_print"})
+    assert results[-1]["status"] == "ok" and len(fake_tsc.prints) == 1  # not `error` for a printed label
+
+
+def test_restart_starts_no_probe_past_the_budget(client, tsc_config, monkeypatch):
+    from printer_service import status
+    monkeypatch.setattr(commands, "RESTART_PROBE_MAX", 0.4)
+    monkeypatch.setattr(commands, "RESTART_TIMEOUT", 20.0)
+    monkeypatch.setattr(commands, "COMMAND_BUDGET", 1.0)
+    monkeypatch.setattr(status, "probe_now", lambda light=False: (time.sleep(0.4), False)[1])  # dead printer
+    start = time.monotonic()
+    results = send(client, tsc_config, {"request_id": "rp", "cmd": "restart"})
+    assert results[-1]["error"] == "restart_timeout" and time.monotonic() - start < 1.1
+
+
+def test_handle_never_leaks_busy(client, tsc_config, monkeypatch):
+    class Boom:
+        def __init__(self, *a, **k):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(commands.threading, "Thread", Boom)
+    commands.handle(client, tsc_config, SimpleNamespace(retain=False, payload=b'{"request_id": "h1", "cmd": "refresh_status"}'))
+    assert commands._busy.acquire(blocking=False)  # not leaked (and handle didn't raise into paho)
+    commands._busy.release()

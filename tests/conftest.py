@@ -155,6 +155,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(status, "_tsc_identity_read", set())
     monkeypatch.setattr(status, "_tsc_down", False)
     monkeypatch.setattr(status, "_last_esc_q_error", None)
+    monkeypatch.setattr(status, "_esc_s_retry", False)
+    monkeypatch.setattr(status, "_esc_s_gave_up", False)
     from printer_service.printers import brother
     monkeypatch.setattr(brother, "_print_error_flags", [])
     monkeypatch.setattr(status, "_counters_read_at", None)
@@ -163,6 +165,7 @@ def isolated_state(tmp_path, monkeypatch):
     # cadence set the real intervals.
     monkeypatch.setattr(status, "ESC_S_DETAIL_INTERVAL", 0.0)
     monkeypatch.setattr(status, "ESC_S_ERROR_INTERVAL", 0.0)
+    monkeypatch.setattr(status, "ESC_S_FRESH_INTERVAL", 0.0)
     monkeypatch.setattr(status, "_refresh", threading.Event())
     # Short batching windows keep worker tests fast.
     monkeypatch.setattr(worker, "BATCH_WINDOW", 0.2)
@@ -171,6 +174,9 @@ def isolated_state(tmp_path, monkeypatch):
     from printer_service import commands
     monkeypatch.setattr(commands, "_seen", commands.OrderedDict())
     monkeypatch.setattr(commands, "_busy", threading.Lock())
+    monkeypatch.setattr(worker, "_intake", threading.Condition())
+    monkeypatch.setattr(worker, "_intake_open", True)
+    monkeypatch.setattr(worker, "_intake_active", 0)
 
 
 @pytest.fixture
