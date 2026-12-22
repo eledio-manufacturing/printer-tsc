@@ -366,11 +366,33 @@ def read_extended(address: str, port: int, timeout: float = ESC_S_TIMEOUT) -> by
         return None
 
 
+def _fail_unless_esc_q_error(code: int, address: str, port: int) -> None:
+    """An ESC!S error fails the round only if ESC!? doesn't show one too.
+
+    Every label of the round passed its ESC!? check, so an error ESC!? also
+    shows (paper out right after the last label) came after them: the labels
+    stay confirmed and the status snapshot reports the error. Only an error
+    ESC!? can't see (TC300 without ribbon: ESC!? 0x00, ESC!S "E@@@") means
+    nothing of the round printed. ESC!? unanswered -> the round fails.
+    """
+    try:
+        esc_q = query_status(address, port)
+    except OSError:
+        raise PrinterStatusError(code, "post_print") from None
+    if esc_q & STATUS_ERROR_MASK:
+        logger.warning("ESC!S error %s also on ESC!? (0x%02x): it came after the round's labels, they stay confirmed",
+                       describe_status(code), esc_q)
+        return
+    raise PrinterStatusError(code, "post_print")
+
+
 def verify_after_print(address: str, port: int) -> None:
     """Post-print ESC!S check, once per worker round; raises when the round must fail.
 
     TC300 (fw 2.13) with the ribbon missing: ESC!? stays 0x00 while the
     printer is in error and prints nothing; only ESC!S reports it.
+    An ESC!S error fails the round only when ESC!? shows none
+    (_fail_unless_esc_q_error).
     An unanswered ESC!S is asked once more; still unanswered, the round fails
     if the last known reading shows an error (PrinterStatusError) or the
     printer didn't answer at all (OSError -> unreachable). Only an invalid
@@ -388,11 +410,12 @@ def verify_after_print(address: str, port: int) -> None:
             continue
         code = extended_error_code(ext)
         if code & STATUS_ERROR_MASK:
-            raise PrinterStatusError(code, "post_print")
+            _fail_unless_esc_q_error(code, address, port)
         return
     known = extended_error_code(_ext_last) if _ext_last is not None else 0
     if known & STATUS_ERROR_MASK:
-        raise PrinterStatusError(known, "post_print")
+        _fail_unless_esc_q_error(known, address, port)
+        return
     if not isinstance(error, ExtendedStatusUnsupported):
         raise OSError(f"no ESC!S reply after print: {error}")
 

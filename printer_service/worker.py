@@ -295,9 +295,12 @@ def _finish_round(outcomes: list) -> None:
 
     ESC!S is read once per worker round, after all its batches / its row: the
     TC300 hung when it got ESC!S every 10 s, and one ESC!S per batch was still
-    one per distinct label. If it reports an error (or the printer stops
-    answering), every job of the round that printed fails: no label of the
-    round is known to have printed (TC300 without ribbon: ESC!? says 0x00).
+    one per distinct label. It decides only errors ESC!? can't see: if it
+    reports one (or the printer stops answering), every job of the round that
+    printed fails: no label of the round is known to have printed (TC300
+    without ribbon: ESC!? says 0x00). A round where ESC!? already reported an
+    error (PrinterStatusError) sends no ESC!S: its per-label results stand
+    (copies 1..k-1 printed before the error at copy k).
 
     Outside device_lock: confirmPrint (up to 20 s per id) and the state file
     write (fsync) must not hold up status probes or a restart. One counter
@@ -305,7 +308,8 @@ def _finish_round(outcomes: list) -> None:
     """
     cfg = runtime.config
     if (not test_preview.TEST_MODE and isinstance(cfg.printer, TscPrinterConfig)
-            and any(o.printed for o in outcomes)):
+            and any(o.printed for o in outcomes)
+            and not any(isinstance(o.error, tsc.PrinterStatusError) for o in outcomes)):
         try:
             with device_lock:
                 tsc.verify_after_print(cfg.printer.address, cfg.printer.port)

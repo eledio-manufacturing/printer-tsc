@@ -286,3 +286,52 @@ def test_intake_counts_as_busy_and_closes():
     worker.open_intake()
     t.join(1)
     assert entered == [1]
+
+
+def _after_label(monkeypatch, n, action):
+    """Run `action(i)` around the i-th label's send_and_verify (1-based); it may raise instead of printing."""
+    from printer_service.printers import tsc
+    real, calls = tsc.send_and_verify, []
+
+    def send_and_verify(address, port, cmd, label_count, timeout=2.0):
+        calls.append(1)
+        if len(calls) == n:
+            return action(lambda: real(address, port, cmd, label_count, timeout))
+        return real(address, port, cmd, label_count, timeout)
+
+    monkeypatch.setattr(tsc, "send_and_verify", send_and_verify)
+
+
+def test_paper_out_at_copy_k_keeps_earlier_copies_confirmed(tsc_config, fake_tsc, print_worker, monkeypatch):
+    """Spec §7: an ESC!? error at copy k leaves copies 1..k-1 confirmed; no round ESC!S overrides that."""
+    from printer_service.printers import tsc
+    confirms = _record_confirms(monkeypatch)
+
+    def paper_out(_print):
+        fake_tsc.code, fake_tsc.ext = 0x04, b"@@@A"
+        raise tsc.PrinterStatusError(0x04, "post_print")
+
+    _after_label(monkeypatch, 3, paper_out)
+    for i in range(3):
+        print_worker.put(_job_id(584, 280, "same", f"p{i}"))
+    assert _wait(lambda: sum(len(c[0]) for c in confirms) >= 3)
+    time.sleep(0.2)
+    assert confirms == [(["p0", "p1"], 1, None, False), (["p2"], 2, "out_of_paper", False)]
+    assert sum(r.count(b"\x1b!S") for r in fake_tsc.raw) == 0
+    assert counters()["labelsPrinted"] == 2
+
+
+def test_error_after_the_last_label_seen_by_esc_q_fails_nothing(tsc_config, fake_tsc, print_worker, monkeypatch):
+    """Paper runs out right after the round's last label: ESC!S and ESC!? both report it."""
+    confirms = _record_confirms(monkeypatch)
+
+    def then_paper_out(do_print):
+        do_print()
+        fake_tsc.code, fake_tsc.ext = 0x04, b"@@@A"
+
+    _after_label(monkeypatch, 3, then_paper_out)
+    for i in range(3):
+        print_worker.put(_job_id(584, 280, "same", f"q{i}"))
+    assert _wait(lambda: confirms)
+    time.sleep(0.2)
+    assert confirms == [(["q0", "q1", "q2"], 1, None, False)]
