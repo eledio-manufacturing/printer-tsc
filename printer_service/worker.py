@@ -1,3 +1,5 @@
+import contextlib
+import dataclasses
 import logging
 import queue
 import threading
@@ -21,9 +23,55 @@ BATCH_WINDOW = 2
 print_queue: queue.Queue = queue.Queue()
 
 
+# Print job intake (mqtt._handle_message: image fetch, up to 35 s, then put()).
+# A job being fetched isn't on print_queue yet, so idle() counts it here too;
+# close_intake() stops new jobs before a service restart execs.
+_intake = threading.Condition()
+_intake_open = True
+_intake_active = 0
+
+
+@contextlib.contextmanager
+def intake():
+    """Wrap receiving one print job (fetch + put). Waits while intake is closed."""
+    global _intake_active
+    with _intake:
+        while not _intake_open:
+            _intake.wait()
+        _intake_active += 1
+    try:
+        yield
+    finally:
+        with _intake:
+            _intake_active -= 1
+            _intake.notify_all()
+
+
+def _idle_locked() -> bool:
+    return _intake_active == 0 and print_queue.unfinished_tasks == 0
+
+
 def idle() -> bool:
-    """No print job queued or in progress."""
-    return print_queue.unfinished_tasks == 0
+    """No print job being received, queued or in progress."""
+    with _intake:
+        return _idle_locked()
+
+
+def close_intake() -> bool:
+    """Stop accepting print jobs if idle; True = closed (reopen with open_intake), False = busy, still open."""
+    global _intake_open
+    with _intake:
+        if not _idle_locked():
+            return False
+        _intake_open = False
+        return True
+
+
+def open_intake() -> None:
+    global _intake_open
+    with _intake:
+        _intake_open = True
+        _intake.notify_all()
 
 
 class JobClaim:
@@ -123,13 +171,31 @@ def _notify(jobs: list, error: Exception | None) -> None:
         on_done = j.get('on_done')
         if on_done and id(j) not in seen:
             seen.add(id(j))
-            on_done(error)
+            try:
+                on_done(error)
+            except Exception:  # one failing callback must not skip the others / the round
+                logger.exception("on_done callback failed (url=%s)", j['url'])
 
 
-def _print_batch(batch: list) -> None:
+@dataclasses.dataclass
+class _Outcome:
+    """Result of one print job of a worker round (a batch or a multi-column row).
+
+    jobs[:printed] printed, the rest failed with `error`. Counting, confirmPrint
+    and on_done happen in _finish_round, after the round's ESC!S check.
+    """
+    jobs: list
+    printed: int = 0
+    error: Exception | None = None
+    # printed jobs -> (labels, ribbon_mm) consumed; None = count nothing (TEST_MODE)
+    consumed: object = None
+    media: dict | None = None
+
+
+def _print_batch(batch: list) -> _Outcome | None:
     batch = [j for j in batch if _claim(j)]
     if not batch:
-        return
+        return None
     job = batch[0]
     count = len(batch)
     print_ids = [j['print_id'] for j in batch]
@@ -143,61 +209,53 @@ def _print_batch(batch: list) -> None:
         title = f"TEST batch x{count} {job['width']}x{job['height']} {job['url']}"
         test_preview.show_test_window(label_img, title)
         logger.info("TEST MODE: displayed %s", title)
-        confirm_all(print_ids, status=1)
-        _notify(batch, None)
-        return
+        return _Outcome(batch, printed=count)
 
     # Each label is its own physical print job (see brother.print_labels /
     # tsc.print_batch): on_printed(i) reports label i as printed, so a jam partway
     # through a batch fails only the remaining labels instead of all-or-nothing.
-    printed = 0
+    outcome = _Outcome(batch)
 
     def _on_printed(i: int) -> None:
-        nonlocal printed
         logger.info("Printed label %d/%d print_id=%s url=%s", i + 1, count, print_ids[i], job['url'])
-        printed = i + 1
+        outcome.printed = i + 1
 
     is_brother = isinstance(cfg.printer, BrotherQlPrinterConfig)
-    media = None
-    error: Exception | None = None
     try:
         if is_brother:
+            outcome.consumed = lambda n: (n, 0.0)
             with device_lock:
                 brother.print_labels(label_img, count, cfg.printer.model, cfg.printer.identifier, on_printed=_on_printed)
         else:
             cmd_prefix = tsc.select_print_command(job['msg_rx'])
             media = tsc.media_of_command(cmd_prefix) if cmd_prefix else None
+            if media:
+                # Single-column: one label per row -> ribbon advances label height + gap (TSC).
+                outcome.media = media
+                outcome.consumed = lambda n: (n, n * (media['heightMm'] + media['gapMm']))
             with device_lock:
                 tsc.print_batch(cfg.printer.address, cfg.printer.port, job['msg_rx'], tsc_bitmap, count, on_printed=_on_printed)
-        logger.info("Batch complete: %d/%d labels printed (url=%s)", printed, count, job['url'])
+        logger.info("Batch complete: %d/%d labels printed (url=%s)", outcome.printed, count, job['url'])
     except Exception as e:
-        error = e
+        outcome.error = e
         logger.error(
             "Error printing to %s after %d/%d labels (url=%s): %s",
-            "Brother QL" if is_brother else "TSC", printed, count, job['url'], e,
+            "Brother QL" if is_brother else "TSC", outcome.printed, count, job['url'], e,
         )
-
-    # Outside device_lock: confirmPrint (up to 20 s per id) and the state file
-    # write (fsync) must not hold up status probes or a restart. One counter
-    # update / state write per batch instead of per label.
-    if printed:
-        # Single-column: one label per row -> ribbon advances label height + gap (TSC).
-        ribbon_mm = printed * (media['heightMm'] + media['gapMm']) if media else 0.0
-        _count_printed(printed, (job['width'], job['height']), ribbon_mm, media)
-        confirm_all(print_ids[:printed], status=1)
-    if error is not None:
-        confirm_all(print_ids[printed:], status=2, note=failure_note(error))
-    _notify(batch[:printed], None)
-    _notify(batch[printed:], error)
+    return outcome
 
 
-def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
+def _print_multi_column(jobs: list, mc_cfg: dict) -> _Outcome | None:
     jobs = [j for j in jobs if _claim(j)]
     if not jobs:
-        return
+        return None
     # Dedupe so confirm_all doesn't POST /api/confirmPrint more than once per id.
     print_ids = list(dict.fromkeys(j['print_id'] for j in jobs if j['print_id']))
     cfg = runtime.config
+    # The whole die-cut row feeds out: every column is a consumed label, blank
+    # (unused) cells of a partial row included; the row uses ribbon once.
+    media = tsc.media_of(mc_cfg['tspl_size'], mc_cfg['tspl_gap'])
+    outcome = _Outcome(jobs, consumed=lambda n: (mc_cfg['cols'], media['heightMm'] + media['gapMm']), media=media)
 
     try:
         margin_px = mc_cfg.get('margin_px', 0)
@@ -217,26 +275,75 @@ def _print_multi_column(jobs: list, mc_cfg: dict) -> None:
             out_path = f"test_multi_column_{int(time.time())}.png"
             composite_img.save(out_path)
             logger.info("TEST MODE: saved composite to %s", out_path)
-            confirm_all(print_ids, status=1)
-            _notify(jobs, None)
-            return
+            return _Outcome(jobs, printed=len(jobs))
 
         bitmaps = [imaging.to_bitmap_bytes(img) for img in images] if margin_px \
             else [j['image_data'][1] for j in jobs]
 
         with device_lock:
             tsc.print_multi_column(cfg.printer.address, cfg.printer.port, images, bitmaps, mc_cfg)
-        # The whole die-cut row feeds out: every column is a consumed label, blank
-        # (unused) cells of a partial row included; the row uses ribbon once.
-        media = tsc.media_of(mc_cfg['tspl_size'], mc_cfg['tspl_gap'])
-        _count_printed(mc_cfg['cols'], (jobs[0]['width'], jobs[0]['height']), media['heightMm'] + media['gapMm'], media)
+        outcome.printed = len(jobs)
         logger.info("Multi-column print OK: %d labels, print_ids=%s", len(print_ids), print_ids)
-        confirm_all(print_ids, status=1)
-        _notify(jobs, None)
     except Exception as e:
+        outcome.error = e
         logger.error("Error printing multi-column to TSC (print_ids=%s): %s", print_ids, e)
-        confirm_all(print_ids, status=2, note=failure_note(e))
-        _notify(jobs, e)
+    return outcome
+
+
+def _finish_round(outcomes: list) -> None:
+    """One ESC!S check for the whole round (TSC), then count, confirm and notify.
+
+    ESC!S is read once per worker round, after all its batches / its row: the
+    TC300 hung when it got ESC!S every 10 s, and one ESC!S per batch was still
+    one per distinct label. If it reports an error (or the printer stops
+    answering), every job of the round that printed fails: no label of the
+    round is known to have printed (TC300 without ribbon: ESC!? says 0x00).
+
+    Outside device_lock: confirmPrint (up to 20 s per id) and the state file
+    write (fsync) must not hold up status probes or a restart. One counter
+    update / state write per batch instead of per label.
+    """
+    cfg = runtime.config
+    if (not test_preview.TEST_MODE and isinstance(cfg.printer, TscPrinterConfig)
+            and any(o.printed for o in outcomes)):
+        try:
+            with device_lock:
+                tsc.verify_after_print(cfg.printer.address, cfg.printer.port)
+        except Exception as e:
+            logger.error("Post-print ESC!S check failed, failing every printed job of this round: %s", e)
+            for o in outcomes:
+                if o.printed:
+                    o.printed = 0
+                    o.error = o.error or e
+    for o in outcomes:
+        try:
+            _confirm(o)
+        except Exception:
+            logger.exception("Failed to confirm print jobs (url=%s)", o.jobs[0]['url'])
+
+
+def _confirm(o: _Outcome) -> None:
+    job = o.jobs[0]
+    if o.printed and o.consumed is not None:
+        labels, ribbon_mm = o.consumed(o.printed)
+        _count_printed(labels, (job['width'], job['height']), ribbon_mm, o.media)
+    ok_ids = list(dict.fromkeys(j['print_id'] for j in o.jobs[:o.printed]))
+    if ok_ids:
+        confirm_all(ok_ids, status=1)
+    if o.error is not None:
+        failed_ids = [i for i in dict.fromkeys(j['print_id'] for j in o.jobs[o.printed:]) if i not in ok_ids]
+        confirm_all(failed_ids, status=2, note=failure_note(o.error))
+    _notify(o.jobs[:o.printed], None)
+    _notify(o.jobs[o.printed:], o.error)
+
+
+def _run_batch(print_fn, jobs: list, *args) -> _Outcome | None:
+    """A crash in one batch fails that batch only; the round's other batches still print."""
+    try:
+        return print_fn(jobs, *args)
+    except Exception as e:
+        logger.exception("Print batch failed unexpectedly (url=%s)", jobs[0]['url'])
+        return _Outcome(jobs, error=e)
 
 
 def _multi_column_cfg(width: int, height: int) -> dict | None:
@@ -285,7 +392,7 @@ def print_worker() -> None:
                 # stay blank (each BITMAP is placed at its own column offset after CLS).
                 if len(batch) < n_cols:
                     logger.debug("Multi-column: partial row %d/%d cols", len(batch), n_cols)
-                _print_multi_column(batch, mc_cfg)
+                outcomes = [_run_batch(_print_multi_column, batch, mc_cfg)]
             else:
                 # Group jobs by (url, width, height) instead of requeuing a mismatch
                 # to the tail -- with interleaved jobs for several items (e.g. 2 copies
@@ -311,8 +418,8 @@ def print_worker() -> None:
                     next_key = (next_job['url'], next_job['width'], next_job['height'])
                     groups.setdefault(next_key, []).append(next_job)
                     taken.append(next_job)
-                for batch in groups.values():
-                    _print_batch(batch)
+                outcomes = [_run_batch(_print_batch, batch) for batch in groups.values()]
+            _finish_round([o for o in outcomes if o is not None])
             # Printer state (flags, lifetime counters) likely changed -- probe and
             # publish the status snapshot now instead of at the next heartbeat.
             status.request_refresh()

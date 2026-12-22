@@ -35,35 +35,38 @@ def _handle_message(config: AppConfig, message) -> None:
         logger.warning("Ignoring retained MQTT message: %r", message.payload[:500])
         return
 
-    msg_rx = json.loads(message.payload.decode("utf-8"))
-    logger.debug("MQTT message received: %s", msg_rx)
+    # Counted as in-flight work (worker.idle) until the job is queued: a service
+    # restart must not exec while an image is being fetched.
+    with worker.intake():
+        msg_rx = json.loads(message.payload.decode("utf-8"))
+        logger.debug("MQTT message received: %s", msg_rx)
 
-    url = msg_rx["url"]
-    width = int(msg_rx.get("width", 0))
-    height = int(msg_rx.get("height", 0))
-    print_id = msg_rx.get('printHistoryId') if url.startswith("https://") else None
+        url = msg_rx["url"]
+        width = int(msg_rx.get("width", 0))
+        height = int(msg_rx.get("height", 0))
+        print_id = msg_rx.get('printHistoryId') if url.startswith("https://") else None
 
-    key = (url, width, height)
-    image_data = cache_get(key)
-    if image_data is None:
-        try:
-            image_data = fetch_image(url)
-            cache_set(key, image_data)
-        except Exception as e:
-            logger.error("Failed to fetch/convert image %s: %s", url, e)
-            worker.confirm_all([print_id], status=2, note="image_fetch_failed")
-            return
-    else:
-        logger.debug("Cache hit for %s %dx%d", url, width, height)
+        key = (url, width, height)
+        image_data = cache_get(key)
+        if image_data is None:
+            try:
+                image_data = fetch_image(url)
+                cache_set(key, image_data)
+            except Exception as e:
+                logger.error("Failed to fetch/convert image %s: %s", url, e)
+                worker.confirm_all([print_id], status=2, note="image_fetch_failed")
+                return
+        else:
+            logger.debug("Cache hit for %s %dx%d", url, width, height)
 
-    worker.print_queue.put({
-        'url': url,
-        'width': width,
-        'height': height,
-        'print_id': print_id,
-        'msg_rx': msg_rx,
-        'image_data': image_data,
-    })
+        worker.print_queue.put({
+            'url': url,
+            'width': width,
+            'height': height,
+            'print_id': print_id,
+            'msg_rx': msg_rx,
+            'image_data': image_data,
+        })
 
 
 def on_connect(client, obj: AppConfig, connect_flags, reason_code, properties):

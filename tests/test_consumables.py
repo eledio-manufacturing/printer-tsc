@@ -1,5 +1,6 @@
 """Spec §6: service counters, persistence, roll-change detection."""
 import json
+import threading
 import time
 
 import pytest
@@ -230,3 +231,58 @@ def test_invalid_state_values_dropped_on_load(caplog):
     assert "Ignoring invalid labelsPrinted" in caplog.text
     consumables.add_printed(1, (584, 280), 28.0)  # used to raise TypeError after the label printed
     assert counters()["labelsPrinted"] == 1
+
+
+def test_one_esc_s_per_round_across_distinct_labels(tsc_config, fake_tsc, print_worker, monkeypatch):
+    """43 serial labels = 43 URLs: one ESC!S per worker round, not per distinct label."""
+    confirms = _record_confirms(monkeypatch)
+    for i in range(3):
+        print_worker.put(_job_id(584, 280, f"serial{i}", f"s{i}"))
+    assert _wait(lambda: len(confirms) == 3)
+    time.sleep(0.2)
+    assert sum(r.count(b"\x1b!S") for r in fake_tsc.raw) == 1
+    assert sorted(c[0][0] for c in confirms) == ["s0", "s1", "s2"] and all(c[1] == 1 for c in confirms)
+
+    confirms.clear()
+    fake_tsc.ext = b"E@@@"
+    for i in range(3):
+        print_worker.put(_job_id(584, 280, f"bad{i}", f"b{i}"))
+    assert _wait(lambda: len(confirms) == 3)
+    assert all(c[1:3] == (2, "other_error") for c in confirms)  # every job of the round fails
+
+
+def test_crash_in_one_batch_does_not_drop_the_round(tsc_config, fake_tsc, print_worker, monkeypatch):
+    confirms = _record_confirms(monkeypatch)
+    real = worker._print_batch
+
+    def flaky(batch):
+        if batch[0]["url"] == "boom":
+            raise RuntimeError("unexpected")
+        return real(batch)
+
+    monkeypatch.setattr(worker, "_print_batch", flaky)
+    bad = {**_job_id(584, 280, "boom", "x1"), "on_done": lambda e: 1 / 0}  # failing callback too
+    print_worker.put(bad)
+    print_worker.put(_job_id(584, 280, "fine", "x2"))
+    assert _wait(lambda: len(confirms) == 2)
+    assert sorted((c[0], c[1]) for c in confirms) == [(["x1"], 2), (["x2"], 1)]
+    assert worker.idle()
+
+
+def test_intake_counts_as_busy_and_closes():
+    with worker.intake():
+        assert not worker.idle() and not worker.close_intake()
+    assert worker.close_intake()  # idle: closed
+    entered = []
+
+    def receive():
+        with worker.intake():
+            entered.append(1)
+
+    t = threading.Thread(target=receive, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    assert entered == []  # a job arriving after close waits
+    worker.open_intake()
+    t.join(1)
+    assert entered == [1]

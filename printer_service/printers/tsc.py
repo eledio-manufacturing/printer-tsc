@@ -175,8 +175,7 @@ def query_status(address: str, port: int, timeout: float = 2.0) -> int:
     return data[0]
 
 
-def send_and_verify(address: str, port: int, cmd: bytes, label_count: int, timeout: float = 2.0,
-                    extended: bool = True) -> None:
+def send_and_verify(address: str, port: int, cmd: bytes, label_count: int, timeout: float = 2.0) -> None:
     """Send a print command and verify it printed cleanly.
 
     A status error (jam, out of paper, head opened, ...) or the printer being
@@ -184,10 +183,10 @@ def send_and_verify(address: str, port: int, cmd: bytes, label_count: int, timeo
     blocking the whole print queue waiting for it to clear, so the caller can
     give up the label and report the failure (with reason) to MSS right away.
 
-    `extended` False skips the post-print ESC!S read; print_batch reads it
-    once after the batch's last label instead of after every label.
+    Verifies with ESC!? only; the caller reads ESC!S once per worker round
+    (verify_after_print).
     """
-    _send_and_verify_once(address, port, cmd, label_count, timeout, extended)
+    _send_and_verify_once(address, port, cmd, label_count, timeout)
 
 
 def _send_throttled(s: socket.socket, data: bytes, chunk_size: int = SEND_CHUNK_SIZE, delay: float = SEND_CHUNK_DELAY) -> None:
@@ -204,8 +203,7 @@ def _send_throttled(s: socket.socket, data: bytes, chunk_size: int = SEND_CHUNK_
             time.sleep(delay)
 
 
-def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int, timeout: float = 2.0,
-                          extended: bool = True) -> None:
+def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int, timeout: float = 2.0) -> None:
     """Send a print command, then poll status on fresh connections until done.
 
     Raw TCP send succeeding does not mean the label actually printed (e.g. paper runs
@@ -236,6 +234,7 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
         s.close()
 
     code = 0x20  # assume still printing until polled otherwise
+    answered = False
     deadline = time.monotonic() + 2.0 + 1.5 * label_count
     while time.monotonic() < deadline:
         time.sleep(0.25)
@@ -246,14 +245,16 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
             # actively printing -- keep polling until the outer deadline
             # instead of treating an ordinary mid-print disconnect as fatal.
             continue
+        answered = True
         # Pause reports 0x10 without the printing bit, so a mid-job pause used to end
         # the poll and confirm silently. Keep polling: the operator may resume in time.
         if not (code & (0x20 | STATUS_PAUSE)):
             break
-    # TC300 (fw 2.13) with the ribbon missing: ESC!? stays 0x00 while the
-    # printer is in error and prints nothing; only ESC!S reports it.
-    if extended:
-        code |= _extended_errors(address, port)
+    if not answered:
+        # No poll answered at all: the TC300 hang (network stack dead) starts like
+        # this right after a BITMAP. One last query with the full timeout, then the
+        # label counts as not printed (note unreachable) instead of confirmed.
+        code = query_status(address, port, timeout=timeout)
     if code & STATUS_ERROR_MASK:
         raise PrinterStatusError(code, "post_print")
     if code & 0x20:
@@ -331,28 +332,69 @@ def mark_answered(name: str) -> None:
     _misses.pop(name, None)
 
 
-def read_extended(address: str, port: int, timeout: float = ESC_S_TIMEOUT) -> bytes | None:
-    """ESC!S status bytes, or None when unknown (given up, no / invalid reply, socket error).
+def _read_ext(address: str, port: int, timeout: float) -> bytes:
+    """ESC!S with the bookkeeping of read_extended; raises OSError when unanswered.
 
-    An invalid reply counts as a miss (mark_miss); a valid one is kept for
-    last_extended(). Caller holds device_lock.
+    Any failure (invalid reply, socket error) counts as a miss (mark_miss, only
+    while ESC!? answers), so repeated failures end in "unsupported" instead of
+    an ESC!S on every probe. A valid reply is kept for last_extended().
     """
     global _ext_last, _ext_tried_at
-    if unsupported("esc_s"):
-        return None
     _ext_tried_at = time.monotonic()
     try:
         ext = query_extended_status(address, port, timeout=timeout)
-    except ExtendedStatusUnsupported as e:
+    except OSError as e:
+        logger.info("TSC ESC!S due but unanswered: %s", e)
         mark_miss(address, port, "esc_s", f"ESC!S ({e}), errors from ESC!? only, no paper/ribbon low warnings",
                   timeout)
-        return None
-    except OSError as e:
-        logger.debug("TSC ESC!S query failed: %s", e)
-        return None
+        raise
     mark_answered("esc_s")
     _ext_last = ext
     return ext
+
+
+def read_extended(address: str, port: int, timeout: float = ESC_S_TIMEOUT) -> bytes | None:
+    """ESC!S status bytes, or None when unknown (given up, no / invalid reply, socket error).
+
+    Caller holds device_lock.
+    """
+    if unsupported("esc_s"):
+        return None
+    try:
+        return _read_ext(address, port, timeout)
+    except OSError:
+        return None
+
+
+def verify_after_print(address: str, port: int) -> None:
+    """Post-print ESC!S check, once per worker round; raises when the round must fail.
+
+    TC300 (fw 2.13) with the ribbon missing: ESC!? stays 0x00 while the
+    printer is in error and prints nothing; only ESC!S reports it.
+    An unanswered ESC!S is asked once more; still unanswered, the round fails
+    if the last known reading shows an error (PrinterStatusError) or the
+    printer didn't answer at all (OSError -> unreachable). Only an invalid
+    reply without a known error passes (firmware without ESC!S, given up after
+    UNSUPPORTED_AFTER misses). Caller holds device_lock.
+    """
+    error: OSError | None = None
+    for _attempt in range(2):
+        if unsupported("esc_s"):
+            return
+        try:
+            ext = _read_ext(address, port, ESC_S_TIMEOUT)
+        except OSError as e:
+            error = e
+            continue
+        code = extended_error_code(ext)
+        if code & STATUS_ERROR_MASK:
+            raise PrinterStatusError(code, "post_print")
+        return
+    known = extended_error_code(_ext_last) if _ext_last is not None else 0
+    if known & STATUS_ERROR_MASK:
+        raise PrinterStatusError(known, "post_print")
+    if not isinstance(error, ExtendedStatusUnsupported):
+        raise OSError(f"no ESC!S reply after print: {error}")
 
 
 def last_extended() -> tuple[bytes | None, float | None]:
@@ -377,12 +419,6 @@ def extended_error_code(ext: bytes) -> int:
     if message == EXT_MESSAGE_ERROR and not code:
         code |= 0x80
     return code
-
-
-def _extended_errors(address: str, port: int) -> int:
-    """ESC!S errors as an ESC!? code; 0 when unknown (no reply, unsupported firmware)."""
-    ext = read_extended(address, port)
-    return extended_error_code(ext) if ext is not None else 0
 
 
 def _read_line(s: socket.socket, terminators: bytes = b"\r\n", limit: int = 256) -> bytes:
@@ -490,24 +526,13 @@ def print_batch(address: str, port: int, msg_rx: dict, tsc_bitmap: bytes, count:
     # PRINT 1,count job, so a jam partway through leaves earlier labels confirmed
     # instead of failing the whole batch -- same reasoning as brother.print_labels.
     cmd = cmd_prefix.encode() + tsc_bitmap + b"\r\nPRINT 1,1\r\n"
-    printed = 0
-    try:
-        for i in range(count):
-            send_and_verify(address, port, cmd, label_count=1, extended=False)
-            printed = i + 1
-        # ESC!S once per batch, after the last label: the TC300 hung when it got
-        # ESC!S every 10 s, and a 43-label batch sent 43. An ESC!S error fails the
-        # whole batch -- the TC300 with the ribbon missing prints nothing while
-        # ESC!? says 0x00, so no label of the batch is known to have printed.
-        ext_code = _extended_errors(address, port)
-        if ext_code & STATUS_ERROR_MASK:
-            printed = 0
-            raise PrinterStatusError(ext_code, "post_print")
-    finally:
-        # An ESC!? error at label k still leaves labels 0..k-1 printed.
+    # ESC!S is not read here: the worker reads it once per round, after all
+    # its batches (verify_after_print). The TC300 hung when it got ESC!S every
+    # 10 s; one ESC!S per batch still meant one per distinct label.
+    for i in range(count):
+        send_and_verify(address, port, cmd, label_count=1)
         if on_printed:
-            for i in range(printed):
-                on_printed(i)
+            on_printed(i)
 
 
 def print_multi_column(address: str, port: int, images: list, bitmaps: list, mc_cfg: dict) -> None:
