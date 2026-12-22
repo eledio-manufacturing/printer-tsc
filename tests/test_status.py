@@ -584,3 +584,15 @@ def test_esc_s_only_error_not_masked_by_another_esc_q_error(fake_tsc):
     fake_tsc.ext = b"@@@A"  # paper out on both: came after the labels, they stay confirmed
     fake_tsc.code = 0x04
     tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+
+
+def test_silent_printer_after_a_cached_esc_s_error_is_unreachable(fake_tsc, monkeypatch):
+    from printer_service.printers import tsc
+    fake_tsc.ext = b"E@@@"
+    tsc.read_extended("127.0.0.1", fake_tsc.port)  # cached: ribbon missing
+    monkeypatch.setattr(tsc, "query_extended_status",
+                        lambda *a, **k: (_ for _ in ()).throw(TimeoutError("timed out")))
+    monkeypatch.setattr(tsc, "query_status", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("timed out")))
+    with pytest.raises(OSError) as e:
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+    assert not isinstance(e.value, tsc.PrinterStatusError)  # note unreachable, not the cached error

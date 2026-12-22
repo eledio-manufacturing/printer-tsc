@@ -388,12 +388,13 @@ def _fail_unless_esc_q_error(code: int, address: str, port: int) -> None:
     stay confirmed and the status snapshot reports the error. Only an error
     ESC!? can't see (TC300 without ribbon: ESC!? 0x00, ESC!S "E@@@") means
     nothing of the round printed -- also when ESC!? shows another error (head
-    opened after the round). ESC!? unanswered -> the round fails.
+    opened after the round). ESC!? unanswered -> the round fails as
+    unreachable (OSError), not as the ESC!S error: that may be a cached reading.
     """
     try:
         esc_q = query_status(address, port)
-    except OSError:
-        raise PrinterStatusError(code, "post_print") from None
+    except OSError as e:
+        raise OSError(f"no ESC!? reply to cross-check ESC!S error {describe_status(code)}: {e}") from e
     if not code & ~esc_q & STATUS_ERROR_MASK:
         logger.warning("ESC!S error %s also on ESC!? (0x%02x): it came after the round's labels, they stay confirmed",
                        describe_status(code), esc_q)
