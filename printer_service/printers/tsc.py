@@ -337,6 +337,12 @@ def mark_answered(name: str) -> None:
 
 
 def _miss_esc_s(address: str, port: int, e: OSError, timeout: float) -> None:
+    # Only firmware without ESC!S is given up: a printer that gave a valid reply
+    # and then misses is busy / slow, and giving up would switch the ribbon
+    # check off until restart.
+    if _ext_last is not None:
+        logger.debug("TSC ESC!S missed (%s), answered before: not counted", e)
+        return
     mark_miss(address, port, "esc_s", f"ESC!S ({e}), errors from ESC!? only, no paper/ribbon low warnings", timeout)
 
 

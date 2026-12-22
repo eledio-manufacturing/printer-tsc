@@ -392,7 +392,7 @@ def test_one_missed_esc_s_reply_does_not_disable_the_post_print_check(fake_tsc):
     fake_tsc.ext = b""
     for _ in range(tsc.UNSUPPORTED_AFTER):
         tsc.read_extended("127.0.0.1", fake_tsc.port)
-    assert tsc.unsupported("esc_s")  # old firmware: given up after UNSUPPORTED_AFTER misses in a row
+    assert not tsc.unsupported("esc_s")  # answered ESC!S before: misses never give it up
 
 
 def test_network_brother_reachable_by_tcp_connect(fake_tsc):
@@ -446,10 +446,7 @@ def test_failed_due_esc_s_retried_at_the_next_probe(client, fake_tsc, real_caden
 def test_giving_up_esc_s_fakes_no_roll_change(client, fake_tsc):
     from printer_service import consumables
     from printer_service.printers import tsc
-    fake_tsc.ext = b"@@@D"
-    status.refresh()
-    assert last_status(client)["flags"] == ["out_of_ribbon"]
-    fake_tsc.ext = b""
+    fake_tsc.ext = b""  # firmware without ESC!S: never a valid reply
     for _ in range(tsc.UNSUPPORTED_AFTER + 1):
         status.refresh()
     assert tsc.unsupported("esc_s") and last_status(client)["flags"] == []
@@ -529,7 +526,7 @@ def test_silent_post_print_round_counts_one_miss(fake_tsc, monkeypatch):
     assert tsc._misses == {"esc_s": 1} and not tsc.unsupported("esc_s")
 
 
-def test_give_up_during_post_print_check_still_fails_a_known_error(fake_tsc, monkeypatch):
+def test_missed_post_print_check_still_fails_a_known_error(fake_tsc, monkeypatch):
     from printer_service.printers import tsc
     fake_tsc.ext = b"E@@@"
     with pytest.raises(tsc.PrinterStatusError):
@@ -537,9 +534,9 @@ def test_give_up_during_post_print_check_still_fails_a_known_error(fake_tsc, mon
     monkeypatch.setattr(tsc, "_misses", {"esc_s": tsc.UNSUPPORTED_AFTER - 1})
     monkeypatch.setattr(tsc, "query_extended_status",
                         lambda *a, **k: (_ for _ in ()).throw(ConnectionResetError("reset")))
-    with pytest.raises(tsc.PrinterStatusError):  # this round's miss gives ESC!S up, the round still fails
+    with pytest.raises(tsc.PrinterStatusError):  # the round still fails on the known error
         tsc.verify_after_print("127.0.0.1", fake_tsc.port)
-    assert tsc.unsupported("esc_s")
+    assert not tsc.unsupported("esc_s")  # answered before: not given up
 
 
 def _slow_esc_s(monkeypatch, delay):
@@ -561,3 +558,18 @@ def test_slow_post_print_esc_s_answered_by_the_longer_retry(fake_tsc, monkeypatc
     assert tsc.read_extended("127.0.0.1", fake_tsc.port) == b"@@@@"  # answered ESC!S before
     _slow_esc_s(monkeypatch, 0.7)
     tsc.verify_after_print("127.0.0.1", fake_tsc.port)  # no OSError: the round stays printed
+
+
+def test_slow_esc_s_never_switches_the_ribbon_check_off(fake_tsc, monkeypatch):
+    from printer_service.printers import tsc
+    assert tsc.read_extended("127.0.0.1", fake_tsc.port) == b"@@@@"
+    _slow_esc_s(monkeypatch, 3.0)  # busier than both attempts wait
+    for _ in range(tsc.UNSUPPORTED_AFTER):
+        with pytest.raises(OSError) as e:
+            tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+        assert not isinstance(e.value, tsc.PrinterStatusError)
+    assert not tsc.unsupported("esc_s")
+    monkeypatch.undo()
+    fake_tsc.ext = b"E@@@"  # ribbon removed later: still caught
+    with pytest.raises(tsc.PrinterStatusError):
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)
