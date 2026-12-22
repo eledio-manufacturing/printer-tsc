@@ -151,6 +151,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(tsc, "_misses", {})
     monkeypatch.setattr(tsc, "_ext_last", None)
     monkeypatch.setattr(tsc, "_ext_tried_at", None)
+    monkeypatch.setattr(tsc, "ESC_S_RETRY_DELAY", 0.0)
     monkeypatch.setattr(status, "_tsc_info_done", False)
     monkeypatch.setattr(status, "_tsc_identity_read", set())
     monkeypatch.setattr(status, "_tsc_down", False)

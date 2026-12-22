@@ -281,6 +281,7 @@ def warning_flags(byte2: int) -> list[str]:
 EXT_ERROR4_BITS = {0x01: 0x04, 0x02: 0x02, 0x04: 0x08, 0x08: 0x08, 0x20: 0x01}
 EXT_MESSAGE_ERROR = 0x45  # byte #1 "E": printer error
 ESC_S_TIMEOUT = 0.5
+ESC_S_RETRY_DELAY = 0.3  # pause before verify_after_print asks an unanswered ESC!S again
 
 # TSC capability memory: queries that never answered aren't retried on every
 # probe (each costs a socket timeout while holding device_lock). A query is
@@ -332,7 +333,11 @@ def mark_answered(name: str) -> None:
     _misses.pop(name, None)
 
 
-def _read_ext(address: str, port: int, timeout: float) -> bytes:
+def _miss_esc_s(address: str, port: int, e: OSError, timeout: float) -> None:
+    mark_miss(address, port, "esc_s", f"ESC!S ({e}), errors from ESC!? only, no paper/ribbon low warnings", timeout)
+
+
+def _read_ext(address: str, port: int, timeout: float, count_miss: bool = True) -> bytes:
     """ESC!S with the bookkeeping of read_extended; raises OSError when unanswered.
 
     Any failure (invalid reply, socket error) counts as a miss (mark_miss, only
@@ -345,8 +350,8 @@ def _read_ext(address: str, port: int, timeout: float) -> bytes:
         ext = query_extended_status(address, port, timeout=timeout)
     except OSError as e:
         logger.info("TSC ESC!S due but unanswered: %s", e)
-        mark_miss(address, port, "esc_s", f"ESC!S ({e}), errors from ESC!? only, no paper/ribbon low warnings",
-                  timeout)
+        if count_miss:
+            _miss_esc_s(address, port, e, timeout)
         raise
     mark_answered("esc_s")
     _ext_last = ext
@@ -399,12 +404,14 @@ def verify_after_print(address: str, port: int) -> None:
     reply without a known error passes (firmware without ESC!S, given up after
     UNSUPPORTED_AFTER misses). Caller holds device_lock.
     """
+    if unsupported("esc_s"):
+        return
     error: OSError | None = None
-    for _attempt in range(2):
-        if unsupported("esc_s"):
-            return
+    for attempt in range(2):
+        if attempt:
+            time.sleep(ESC_S_RETRY_DELAY)
         try:
-            ext = _read_ext(address, port, ESC_S_TIMEOUT)
+            ext = _read_ext(address, port, ESC_S_TIMEOUT, count_miss=False)
         except OSError as e:
             error = e
             continue
@@ -412,6 +419,10 @@ def verify_after_print(address: str, port: int) -> None:
         if code & STATUS_ERROR_MASK:
             _fail_unless_esc_q_error(code, address, port)
         return
+    # One miss per round, however many attempts: two back-to-back misses used
+    # to give ESC!S up after one silent round and one more miss. A give-up here
+    # still lets the known-error / unreachable checks below decide this round.
+    _miss_esc_s(address, port, error, ESC_S_TIMEOUT)
     known = extended_error_code(_ext_last) if _ext_last is not None else 0
     if known & STATUS_ERROR_MASK:
         _fail_unless_esc_q_error(known, address, port)

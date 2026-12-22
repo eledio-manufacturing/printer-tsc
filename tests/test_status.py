@@ -515,3 +515,24 @@ def test_failed_esc_s_retried_once_not_every_heartbeat(client, fake_tsc, real_ca
     for _ in range(20):
         status.refresh(detail=False)
     assert len(attempts) <= 2
+
+
+def test_silent_post_print_round_counts_one_miss(fake_tsc, monkeypatch):
+    from printer_service.printers import tsc
+    monkeypatch.setattr(tsc, "query_extended_status",
+                        lambda *a, **k: (_ for _ in ()).throw(tsc.ExtendedStatusUnsupported("invalid ESC!S reply b''")))
+    tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+    assert tsc._misses == {"esc_s": 1} and not tsc.unsupported("esc_s")
+
+
+def test_give_up_during_post_print_check_still_fails_a_known_error(fake_tsc, monkeypatch):
+    from printer_service.printers import tsc
+    fake_tsc.ext = b"E@@@"
+    with pytest.raises(tsc.PrinterStatusError):
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)  # known: ribbon missing
+    monkeypatch.setattr(tsc, "_misses", {"esc_s": tsc.UNSUPPORTED_AFTER - 1})
+    monkeypatch.setattr(tsc, "query_extended_status",
+                        lambda *a, **k: (_ for _ in ()).throw(ConnectionResetError("reset")))
+    with pytest.raises(tsc.PrinterStatusError):  # this round's miss gives ESC!S up, the round still fails
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+    assert tsc.unsupported("esc_s")
