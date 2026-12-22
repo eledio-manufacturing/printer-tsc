@@ -77,7 +77,7 @@ MQTT broker --publish--> printer-tsc --HTTP GET--> ERP or MSS (image)
 
 On startup:
 
-1. Takes an exclusive `fcntl.flock` on `config/.printer-tsc.lock` (`_acquire_instance_lock`). If another instance already holds it, logs an error and exits with code 1 — two instances on one config would both consume every MQTT message and print each label twice. The kernel releases the lock when the process dies, so a crash leaves nothing stale. If the lock file can't be created (unwritable config dir), it only logs a warning and continues.
+1. Takes an exclusive `fcntl.flock` on `config/.printer-tsc.lock` (`_acquire_instance_lock`). If another instance already holds it, logs an error and exits with code 1 — two instances on one config would both consume every MQTT message and print each label twice. The kernel releases the lock when the process dies, so a crash leaves nothing stale. If the lock file exists but isn't writable (created by another user), it is opened read-only and locked anyway — `flock` excludes on a read-only fd too. Only if the lock file can't be opened at all (unwritable config dir) or `flock` fails for another reason (e.g. `ENOLCK`) does it log a warning and continue.
 2. Loads and validates `config/config.yaml` into a Pydantic `AppConfig` (`printer_service/config.py`). The path is resolved relative to the project directory (`config.CONFIG_PATH`), not the working directory. If loading/validation fails, the process logs an error and exits with code 1 (so systemd `Restart=on-failure` and monitoring notice it).
 3. Stores that config in `printer_service/runtime.py`'s module-level `config` variable — a process-wide singleton read by every other module (avoids threading config through every function call).
 4. Applies `logging.level` (default `INFO`) to all logging, console included — under systemd the console goes to journald on the same SD card — and optionally configures rotating file logging (`_configure_file_logging`).
@@ -101,7 +101,7 @@ Top-level sections:
 - **`printer`**: a discriminated union on `type`:
   - `type: tsc` — `address`, `port` (raw TCP/TSPL), `health_poll_interval` (seconds; `None`/`0` disables the background health-poll thread).
   - `type: brother_ql` — `identifier` (a `usb://VID:PID` or `tcp://host:port` string understood by `brother_ql_next`), `model` (e.g. `QL-500`; validated at startup against `brother_ql`'s model list, so a typo fails config loading instead of the first print).
-- **`logging`** (optional): `path` (file or directory — a directory gets `printer-tsc.log` appended), `level` (default `INFO`, applies to console too), `max_bytes` (default 10 MB)/`backup_count` for log rotation. Omit for console-only logging.
+- **`logging`** (optional): `path` (file or directory — a directory gets `printer-tsc.log` appended), `level` (default `INFO`, case-insensitive, validated at startup; applies to console too), `max_bytes` (default 10 MB)/`backup_count` for log rotation. Omit for console-only logging.
 
 ## The print flow, end to end
 

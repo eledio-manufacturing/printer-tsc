@@ -79,6 +79,12 @@ def check_usb_access(identifier: str) -> None:
     except ValueError as e:
         logger.error("Brother USB: malformed identifier %r: %s", identifier, e)
         return
+    except usb.core.USBError as e:
+        logger.error("Brother USB: device lookup failed for %s: %s", identifier, e)
+        return
+    except Exception:
+        logger.exception("Brother USB: unexpected error checking %s", identifier)
+        return
     if dev is None:
         logger.error("Brother USB: no device %s found (unplugged or powered off?)", identifier)
         return

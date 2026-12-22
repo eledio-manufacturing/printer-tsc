@@ -52,17 +52,28 @@ def _acquire_instance_lock():
     Returns the open lock file -- it must stay referenced for the process lifetime.
     """
     lock_path = CONFIG_PATH.with_name('.printer-tsc.lock')
+    # open() fds are non-inheritable (PEP 446), so an exec'd restart releases the lock.
     try:
         lock_file = open(lock_path, 'w')
     except OSError as e:
-        # A guard, not a requirement: an unwritable config dir must not stop printing.
-        logger.warning("Cannot create instance lock %s, running without it: %s", lock_path, e)
-        return None
+        # flock works on a read-only fd too: a lock file created by another user
+        # (e.g. root vs. the service user) must still exclude a second instance.
+        try:
+            lock_file = open(lock_path, 'r')
+        except OSError:
+            # A guard, not a requirement: an unwritable config dir must not stop printing.
+            logger.warning("Cannot create instance lock %s, running without it: %s", lock_path, e)
+            return None
     try:
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         logger.error("Another printer service instance is already running (lock %s held)", lock_path)
         raise SystemExit(1)
+    except OSError as e:
+        # e.g. ENOLCK on a filesystem without lock support -- still only a guard.
+        logger.warning("Cannot lock instance lock %s, running without it: %s", lock_path, e)
+        lock_file.close()
+        return None
     return lock_file
 
 

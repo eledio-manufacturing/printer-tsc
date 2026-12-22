@@ -38,6 +38,15 @@ class LoggingConfig(BaseModel):
     max_bytes: int = 10 * 1024 * 1024
     backup_count: int = 5
 
+    @field_validator('level', mode='before')
+    @classmethod
+    def _valid_level(cls, v):
+        # setLevel() raises on an unknown name at startup; fail in config validation instead.
+        level = str(v).upper()
+        if level not in logging.getLevelNamesMapping():
+            raise ValueError(f"invalid logging level {v!r}, expected one of DEBUG, INFO, WARNING, ERROR, CRITICAL")
+        return level
+
 
 class TscPrinterConfig(BaseModel):
     type: Literal['tsc']
