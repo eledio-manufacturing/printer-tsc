@@ -301,6 +301,7 @@ _misses: dict[str, int] = {}
 # reuses the reading instead of asking again (status.ESC_S_*_INTERVAL).
 _ext_last: bytes | None = None
 _ext_tried_at: float | None = None
+_ext_read_at: float | None = None  # monotonic time of the last valid ESC!S reply
 
 
 class ExtendedStatusUnsupported(OSError):
@@ -353,7 +354,7 @@ def _read_ext(address: str, port: int, timeout: float, count_miss: bool = True) 
     while ESC!? answers), so repeated failures end in "unsupported" instead of
     an ESC!S on every probe. A valid reply is kept for last_extended().
     """
-    global _ext_last, _ext_tried_at
+    global _ext_last, _ext_tried_at, _ext_read_at
     _ext_tried_at = time.monotonic()
     try:
         ext = query_extended_status(address, port, timeout=timeout)
@@ -364,6 +365,7 @@ def _read_ext(address: str, port: int, timeout: float, count_miss: bool = True) 
         raise
     mark_answered("esc_s")
     _ext_last = ext
+    _ext_read_at = time.monotonic()
     return ext
 
 
@@ -448,6 +450,11 @@ def verify_after_print(address: str, port: int) -> None:
 def last_extended() -> tuple[bytes | None, float | None]:
     """(last valid ESC!S status bytes, monotonic time of the last ESC!S attempt); None = never."""
     return _ext_last, _ext_tried_at
+
+
+def extended_read_at() -> float | None:
+    """Monotonic time of the last valid ESC!S reply (print path or probe); None = never."""
+    return _ext_read_at
 
 
 def extended_error_code(ext: bytes) -> int:

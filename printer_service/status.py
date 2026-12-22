@@ -89,8 +89,10 @@ _last_esc_q_error: int | None = None  # ESC!? error bits of the last reachable p
 # The last due ESC!S got no answer: ask again at the next probe instead of
 # keeping a stale reading for 60 / 300 s. Once only: a failed retry falls back
 # to the normal schedule (the miss counter alone doesn't bound it -- a printer
-# answering ESC!? in 0.5-2 s never counts a miss).
-_esc_s_retry = False
+# answering ESC!? in 0.5-2 s never counts a miss). Holds the monotonic time of
+# the failed attempt; a valid reading after it (e.g. the post-print check's)
+# cancels the retry.
+_esc_s_retry: float | None = None
 _esc_s_gave_up = False  # the probe has seen tsc give ESC!S up (flags baseline reset once)
 
 
@@ -346,10 +348,16 @@ def _to_int(value: str | None) -> int | None:
         return None
 
 
+def _esc_s_retry_pending() -> bool:
+    """The last due ESC!S failed and no valid reading came after it."""
+    read_at = tsc.extended_read_at()
+    return _esc_s_retry is not None and (read_at is None or read_at < _esc_s_retry)
+
+
 def _esc_s_due(esc_q_error: int, detail: bool, fresh: bool) -> bool:
     """Whether this probe reads ESC!S (see ESC_S_DETAIL_INTERVAL / ESC_S_ERROR_INTERVAL)."""
     last, tried_at = tsc.last_extended()
-    if _esc_s_retry or tried_at is None or esc_q_error != _last_esc_q_error:
+    if _esc_s_retry_pending() or tried_at is None or esc_q_error != _last_esc_q_error:
         return True
     age = time.monotonic() - tried_at
     if fresh and age >= ESC_S_FRESH_INTERVAL:
@@ -407,9 +415,9 @@ def _probe_tsc(printer, detail: bool = False, fresh: bool = False, light: bool =
         # A due ESC!S that gets no answer keeps the last reading's errors: one
         # garbled reply must not clear an ESC!S-only error (and fake a roll change).
         if _esc_s_due(esc_q_error, detail, fresh):
-            retrying = _esc_s_retry
+            retrying = _esc_s_retry_pending()
             failed = tsc.read_extended(address, port, timeout=QUERY_TIMEOUT) is None
-            _esc_s_retry = failed and not retrying
+            _esc_s_retry = tsc.last_extended()[1] if failed and not retrying else None
             if failed:
                 fields[_EXT_UNKNOWN] = True
         last, _tried_at = tsc.last_extended()
@@ -422,7 +430,7 @@ def _probe_tsc(printer, detail: bool = False, fresh: bool = False, light: bool =
         # ESC!S just given up: its errors drop out of the flags. Start a new
         # roll-change baseline instead of reading that as e.g. ribbon_restored.
         _esc_s_gave_up = True
-        _esc_s_retry = False
+        _esc_s_retry = None
         with _lock:
             _last_flags = None
     _last_esc_q_error = esc_q_error

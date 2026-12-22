@@ -596,3 +596,16 @@ def test_silent_printer_after_a_cached_esc_s_error_is_unreachable(fake_tsc, monk
     with pytest.raises(OSError) as e:
         tsc.verify_after_print("127.0.0.1", fake_tsc.port)
     assert not isinstance(e.value, tsc.PrinterStatusError)  # note unreachable, not the cached error
+
+
+def test_esc_s_retry_dropped_after_a_newer_post_print_reading(client, fake_tsc, real_cadence):
+    from printer_service.printers import tsc
+    status.refresh()
+    fake_tsc.code = 0x01  # head opened: ESC!? error appears -> ESC!S due
+    fake_tsc.ext = b""  # ... but garbled: retry armed
+    status.refresh(detail=False)
+    fake_tsc.ext = b"@@@@"
+    tsc.verify_after_print("127.0.0.1", fake_tsc.port)  # a print round reads ESC!S fine
+    n = esc_s_sent(fake_tsc)
+    status.refresh(detail=False)
+    assert esc_s_sent(fake_tsc) == n  # the newer reading stands, no extra ESC!S
