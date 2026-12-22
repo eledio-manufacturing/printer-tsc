@@ -282,6 +282,9 @@ EXT_ERROR4_BITS = {0x01: 0x04, 0x02: 0x02, 0x04: 0x08, 0x08: 0x08, 0x20: 0x01}
 EXT_MESSAGE_ERROR = 0x45  # byte #1 "E": printer error
 ESC_S_TIMEOUT = 0.5
 ESC_S_RETRY_DELAY = 0.3  # pause before verify_after_print asks an unanswered ESC!S again
+# verify_after_print's second ESC!S waits as long as ESC!?: a printer still busy
+# right after the last label must not fail (and reprint) a whole printed round.
+ESC_S_RETRY_TIMEOUT = 2.0
 
 # TSC capability memory: queries that never answered aren't retried on every
 # probe (each costs a socket timeout while holding device_lock). A query is
@@ -398,7 +401,7 @@ def verify_after_print(address: str, port: int) -> None:
     printer is in error and prints nothing; only ESC!S reports it.
     An ESC!S error fails the round only when ESC!? shows none
     (_fail_unless_esc_q_error).
-    An unanswered ESC!S is asked once more; still unanswered, the round fails
+    An unanswered ESC!S is asked once more (ESC_S_RETRY_TIMEOUT); still unanswered, the round fails
     if the last known reading shows an error (PrinterStatusError) or the
     printer didn't answer at all (OSError -> unreachable). An empty / invalid
     reply passes only from a printer that never gave a valid ESC!S reply in
@@ -412,7 +415,7 @@ def verify_after_print(address: str, port: int) -> None:
         if attempt:
             time.sleep(ESC_S_RETRY_DELAY)
         try:
-            ext = _read_ext(address, port, ESC_S_TIMEOUT, count_miss=False)
+            ext = _read_ext(address, port, ESC_S_RETRY_TIMEOUT if attempt else ESC_S_TIMEOUT, count_miss=False)
         except OSError as e:
             error = e
             continue

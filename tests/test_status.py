@@ -540,3 +540,24 @@ def test_give_up_during_post_print_check_still_fails_a_known_error(fake_tsc, mon
     with pytest.raises(tsc.PrinterStatusError):  # this round's miss gives ESC!S up, the round still fails
         tsc.verify_after_print("127.0.0.1", fake_tsc.port)
     assert tsc.unsupported("esc_s")
+
+
+def _slow_esc_s(monkeypatch, delay):
+    """ESC!S that answers only after `delay` s (printer busy right after a print)."""
+    from printer_service.printers import tsc
+    real = tsc.query_extended_status
+
+    def q(address, port, timeout=2.0):
+        if delay > timeout:
+            time.sleep(timeout)
+            raise tsc.ExtendedStatusUnsupported("invalid ESC!S reply b''")
+        return real(address, port, timeout=timeout)
+
+    monkeypatch.setattr(tsc, "query_extended_status", q)
+
+
+def test_slow_post_print_esc_s_answered_by_the_longer_retry(fake_tsc, monkeypatch):
+    from printer_service.printers import tsc
+    assert tsc.read_extended("127.0.0.1", fake_tsc.port) == b"@@@@"  # answered ESC!S before
+    _slow_esc_s(monkeypatch, 0.7)
+    tsc.verify_after_print("127.0.0.1", fake_tsc.port)  # no OSError: the round stays printed
