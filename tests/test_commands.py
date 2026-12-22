@@ -135,7 +135,7 @@ def test_restart_waits_for_print_then_errors(client, tsc_config, monkeypatch):
     monkeypatch.setattr(commands, "PRINTER_WAIT", 0.2)
     with device_lock:
         results = send(client, tsc_config, {"request_id": "r-3", "cmd": "restart"})
-    assert results[-1] == {**results[-1], "status": "error", "error": "printer busy printing"}
+    assert results[-1] == {**results[-1], "status": "error", "error": "busy"}
 
 
 def test_restart_brother_usb_reset(monkeypatch):
@@ -277,3 +277,93 @@ def test_test_print_unknown_size_fails_like_a_job(client, tsc_config, fake_tsc, 
 def test_test_print_bad_size_rejected_without_received(client, tsc_config, extra):
     results = send(client, tsc_config, {"request_id": "ts-3", "cmd": "test_print", **extra})
     assert len(results) == 1 and results[0]["status"] == "error" and "width and height" in results[0]["error"]
+
+
+def test_refresh_status_busy_when_printer_stays_busy(client, tsc_config, monkeypatch):
+    from printer_service import status
+    monkeypatch.setattr(status, "REFRESH_WAIT", 0.2)
+    with device_lock:
+        results = send(client, tsc_config, {"request_id": "rb", "cmd": "refresh_status"})
+    assert results[-1] == {**results[-1], "status": "error", "error": "busy"}
+
+
+def test_duplicate_request_id_ignored(client, tsc_config):
+    assert [r["status"] for r in send(client, tsc_config, {"request_id": "d1", "cmd": "refresh_status"})] == \
+        ["received", "ok"]
+    commands.handle(client, tsc_config, SimpleNamespace(retain=False, payload=b'{"request_id": "d1", "cmd": "refresh_status"}'))
+    time.sleep(0.3)
+    assert [r["request_id"] for r in client.on(RESULT_TOPIC)] == ["d1", "d1"]  # QoS 1 redelivery: no second run
+
+
+def test_second_command_while_one_runs_is_busy(client, tsc_config, monkeypatch):
+    _unreachable_then(monkeypatch, down=None)  # restart runs until RESTART_TIMEOUT
+    commands.handle(client, tsc_config, SimpleNamespace(retain=False, payload=b'{"request_id": "c1", "cmd": "restart"}'))
+    time.sleep(0.1)
+    results = send(client, tsc_config, {"request_id": "c2", "cmd": "test_print"}, timeout=1)
+    assert results == [{**results[0], "request_id": "c2", "status": "error", "error": "busy"}]  # no received
+
+
+def test_test_print_size_bound_and_unknown_size_makes_no_image(client, tsc_config, monkeypatch):
+    from printer_service import imaging
+    assert commands.MAX_TEST_SIZE == 2218  # largest known label side (Brother 62x100 at 600 dpi)
+    results = send(client, tsc_config, {"request_id": "big", "cmd": "test_print", "width": 5000, "height": 5000})
+    assert len(results) == 1 and "width and height" in results[0]["error"]
+    made = []
+    monkeypatch.setattr(imaging, "text_label", lambda *a, **k: made.append(a))
+    results = send(client, tsc_config, {"request_id": "unk", "cmd": "test_print", "width": 2000, "height": 2000})
+    assert results[-1] == {**results[-1], "status": "error", "error": "unsupported_size:2000x2000"}
+    assert made == []
+
+
+def test_timed_out_test_print_never_prints_later(client, tsc_config, fake_tsc, print_worker, monkeypatch):
+    monkeypatch.setattr(commands, "TEST_PRINT_WAIT", 0.05)  # gives up within the worker's batching window
+    results = send(client, tsc_config, {"request_id": "late", "cmd": "test_print"})
+    assert results[-1]["status"] == "error" and "not finished" in results[-1]["error"]
+    time.sleep(1.0)
+    assert fake_tsc.prints == []
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_restart_service_refused_while_prints_pending(client, tsc_config, monkeypatch):
+    from printer_service import worker
+    execs = []
+    monkeypatch.setattr(commands.os, "execv", lambda exe, argv: execs.append(1))
+    monkeypatch.setattr(worker, "idle", lambda: False)
+    results = send(client, tsc_config, {"request_id": "sb", "cmd": "restart", "target": "service"}, timeout=1)
+    assert results == [{**results[0], "status": "error", "error": "busy"}] and execs == []
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_restart_service_execs_holding_the_printer(client, tsc_config, monkeypatch):
+    locked = []
+
+    def fake_execv(exe, argv):
+        locked.append(device_lock.locked())
+        raise _Execd
+
+    monkeypatch.setattr(commands.os, "execv", fake_execv)
+    monkeypatch.setattr(commands.logging, "shutdown", lambda: None)
+    commands.handle(client, tsc_config, SimpleNamespace(
+        retain=False, payload=b'{"request_id": "sl", "cmd": "restart", "target": "service"}'))
+    end = time.monotonic() + 5
+    while not locked and time.monotonic() < end:
+        time.sleep(0.05)
+    assert locked == [True]  # no BITMAP cut mid-stream by the exec
+    time.sleep(0.1)
+    assert device_lock.acquire(timeout=1)  # released again because the (fake) exec failed
+    device_lock.release()
+
+
+def test_restart_unreachable_printer_reports_key_not_raw_error(client, tsc_config, fake_tsc):
+    fake_tsc.close()
+    results = send(client, tsc_config, {"request_id": "ru", "cmd": "restart"})
+    assert results[-1] == {**results[-1], "status": "error", "error": "unreachable"}
+
+
+def test_restart_result_within_the_command_budget(client, tsc_config, monkeypatch):
+    _unreachable_then(monkeypatch, down=None)
+    monkeypatch.setattr(commands, "RESTART_TIMEOUT", 20.0)
+    monkeypatch.setattr(commands, "COMMAND_BUDGET", 0.8)
+    start = time.monotonic()
+    results = send(client, tsc_config, {"request_id": "rt", "cmd": "restart"})
+    assert results[-1]["error"] == "restart_timeout" and time.monotonic() - start < 1.5

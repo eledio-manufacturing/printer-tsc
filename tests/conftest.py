@@ -168,6 +168,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "BATCH_WINDOW", 0.2)
     monkeypatch.setattr(tsc, "MULTI_COLUMN_WINDOW", 0.2)
     monkeypatch.setattr(runtime, "config", None)
+    from printer_service import commands
+    monkeypatch.setattr(commands, "_seen", commands.OrderedDict())
+    monkeypatch.setattr(commands, "_busy", threading.Lock())
 
 
 @pytest.fixture

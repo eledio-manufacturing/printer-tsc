@@ -8,6 +8,8 @@ Replies:  {"request_id": "…", "status": "received", "ts": "…"} right after t
 Field names follow the O2 SIM worker (`simcard/cmd` / `simcard/result`) so MSS reuses its code.
 Commands run in their own thread: they block on the printer, and publishing
 from the paho callback thread while waiting for delivery would deadlock its loop.
+One command runs at a time (another one meanwhile gets `error` "busy" without
+`received`), and a request_id seen before (QoS 1 redelivery) is ignored.
 """
 import json
 import logging
@@ -15,19 +17,23 @@ import os
 import sys
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 
 from printer_service import consumables, imaging, runtime, status, worker
 from printer_service.config import BrotherQlPrinterConfig
-from printer_service.printers import brother, device_lock, tsc
+from printer_service.printers import UnsupportedSizeError, brother, device_lock, tsc
 
 logger = logging.getLogger(__name__)
 
 COMMANDS = ("restart", "test_print", "refresh_status")
 
 # MSS waits up to 25 s for the final result; finish (or give up) before that.
-PRINTER_WAIT = 15.0     # wait for a running print to release the printer (restart)
+# Every command shares one budget from its arrival, 2 s under the MSS deadline.
+COMMAND_BUDGET = 23.0
+PRINTER_WAIT = 5.0      # wait for a running print to release the printer (restart), else `busy`
 TEST_PRINT_WAIT = 20.0  # batching window + print + status verification
+SERVICE_RESTART_WAIT = 10.0  # restart of the service: wait for queued / running prints, else `busy`
 
 # Restart: `ok` only once the printer answers again. TC300 is back ~6 s after
 # ESC!C; one in three restarts on tsc_03 never came back (power cycle needed),
@@ -36,7 +42,16 @@ RESTART_TIMEOUT = 20.0  # give up waiting for the printer
 RESTART_POLL = 2.0      # probe interval while waiting
 RESTART_GRACE = 6.0     # an answer this early counts only after the printer was seen down
 
-MAX_TEST_SIZE = 5000  # px, sanity bound for test_print width / height
+# px, bound for test_print width / height: the largest side of any known label
+# size (TSC, Brother, Brother 600 dpi). An unknown size within it fails with
+# unsupported_size:WxH before the label image is made.
+MAX_TEST_SIZE = max(max(size) for size in (*tsc.TSC_LABEL_SIZES, *tsc.MULTI_COLUMN_SIZES,
+                                           *brother.BROTHER_LABEL_SIZES, *brother.DPI_600_UPSCALE.values()))
+
+# request_ids of the last SEEN_IDS commands, to drop QoS 1 redeliveries.
+SEEN_IDS = 64
+_seen: OrderedDict = OrderedDict()
+_busy = threading.Lock()  # held while a command runs
 
 # test_print label size when neither the command nor a printed job gives one (lastJobSize unknown).
 DEFAULT_TEST_SIZE = {"tsc": (584, 280), "brother_ql": (696, 271)}
@@ -106,6 +121,17 @@ def _reply(client, request_id, status_: str, error: str | None = None):
     return client.publish(topic, json.dumps(payload), qos=1)
 
 
+def _seen_before(request_id) -> bool:
+    """Remember request_id; True if it was seen among the last SEEN_IDS commands."""
+    key = json.dumps(request_id, sort_keys=True)
+    if key in _seen:
+        return True
+    _seen[key] = None
+    while len(_seen) > SEEN_IDS:
+        _seen.popitem(last=False)
+    return False
+
+
 def handle(client, config, message) -> None:
     """paho callback for `<topicName>/cmd`."""
     if message.retain:
@@ -119,47 +145,73 @@ def handle(client, config, message) -> None:
         logger.error("Rejected command %r: %s", message.payload, e)
         _reply(client, e.request_id, "error", str(e))
         return
+    if _seen_before(request_id):
+        logger.warning("Ignoring duplicate command (QoS 1 redelivery): %s", msg)
+        return
+    deadline = time.monotonic() + COMMAND_BUDGET
+    busy = _busy
+    if not busy.acquire(blocking=False):
+        logger.warning("Rejected command, another one is running: %s", msg)
+        _reply(client, request_id, "error", "busy")
+        return
+    if cmd == "restart" and msg.get("target") == "service" and not worker.idle():
+        busy.release()
+        logger.warning("Rejected service restart, print jobs pending: %s", msg)
+        _reply(client, request_id, "error", "busy")
+        return
     logger.info("Command received: %s", msg)
     received = _reply(client, request_id, "received")
-    threading.Thread(target=_run, args=(client, request_id, cmd, msg, received), daemon=True).start()
+    threading.Thread(target=_run, args=(client, request_id, cmd, msg, received, deadline, busy), daemon=True).start()
 
 
-def _run(client, request_id, cmd: str, msg: dict, received) -> None:
+def _run(client, request_id, cmd: str, msg: dict, received, deadline: float, busy: threading.Lock) -> None:
     try:
-        if cmd == "restart" and msg.get("target") == "service":
-            _restart_service(received)  # does not return; result is `received` only
-        elif cmd == "restart":
-            _restart_printer()
-        elif cmd == "test_print":
-            _test_print(request_id, _test_print_size(msg))
-        elif cmd == "refresh_status":
-            status.refresh(wait=status.REFRESH_WAIT)
-    except Exception as e:
-        logger.error("Command %s (request_id=%s) failed: %s", cmd, request_id, e)
-        _reply(client, request_id, "error", str(e) or type(e).__name__)
-        return
-    _reply(client, request_id, "ok")
+        error = None
+        try:
+            if cmd == "restart" and msg.get("target") == "service":
+                _restart_service(received, deadline)  # does not return; result is `received` only
+            elif cmd == "restart":
+                _restart_printer(deadline)
+            elif cmd == "test_print":
+                _test_print(request_id, _test_print_size(msg), deadline)
+            elif cmd == "refresh_status":
+                if not status.refresh(wait=min(status.REFRESH_WAIT, _remaining(deadline)), fresh=True):
+                    raise CommandError("busy")
+        except CommandError as e:
+            logger.error("Command %s (request_id=%s) failed: %s", cmd, request_id, e)
+            error = str(e)
+        except Exception as e:
+            # Raw exception text stays in the log; MSS gets a §7 key (e.g. unreachable).
+            logger.error("Command %s (request_id=%s) failed: %s", cmd, request_id, e)
+            error = worker.failure_note(e)
+        _reply(client, request_id, "error" if error else "ok", error)
+    finally:
+        busy.release()
 
 
-def _restart_printer() -> None:
+def _remaining(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
+
+
+def _restart_printer(deadline: float) -> None:
     """TSC: ESC!C (never ESC!R, it deletes downloaded files). Brother: USB reset.
 
     Holds device_lock until the printer answers again: print jobs wait for the
     restart instead of failing against a rebooting printer.
     """
     printer = runtime.config.printer
-    if not device_lock.acquire(timeout=PRINTER_WAIT):
-        raise CommandError("printer busy printing")
+    if not device_lock.acquire(timeout=min(PRINTER_WAIT, _remaining(deadline))):
+        raise CommandError("busy")
     try:
         if isinstance(printer, BrotherQlPrinterConfig):
             if not brother.reset_usb(printer.identifier):
-                raise CommandError("Brother printer not found on USB")
+                raise CommandError("unreachable")
         else:
             tsc.restart(printer.address, printer.port)
         status.set_restarting(True)
         status.publish()
         try:
-            back = _wait_until_back()
+            back = _wait_until_back(deadline)
         finally:
             status.set_restarting(False)
             status.publish()
@@ -169,41 +221,76 @@ def _restart_printer() -> None:
         raise CommandError("restart_timeout")
 
 
-def _wait_until_back() -> bool:
+def _wait_until_back(deadline: float) -> bool:
     start = time.monotonic()
+    end = min(start + RESTART_TIMEOUT, deadline)
     seen_down = False
-    while time.monotonic() - start < RESTART_TIMEOUT:
-        time.sleep(RESTART_POLL)
+    while time.monotonic() < end:
+        time.sleep(max(0.0, min(RESTART_POLL, end - time.monotonic())))
         if not status.probe_now():
             seen_down = True
         elif seen_down or time.monotonic() - start >= RESTART_GRACE:
             logger.info("Printer back %.0f s after restart", time.monotonic() - start)
             return True
-    logger.error("Printer did not answer within %.0f s after restart", RESTART_TIMEOUT)
+    logger.error("Printer did not answer within %.0f s after restart", time.monotonic() - start)
     return False
 
 
-def _restart_service(received) -> None:
-    """Re-exec the service process after `received` is delivered to the broker."""
+def _restart_service(received, deadline: float) -> None:
+    """Re-exec the service process after `received` is delivered to the broker.
+
+    Waits until no print job is queued or printing and keeps device_lock, so
+    the exec never cuts a BITMAP mid-stream or drops queued jobs (and their
+    confirmPrint); still busy after SERVICE_RESTART_WAIT -> `busy`.
+    """
     try:
         if received is not None:
             received.wait_for_publish(timeout=5)
     except Exception as e:
         logger.warning("`received` reply not confirmed before restart: %s", e)
-    logger.warning("Restarting service process on MSS command")
-    logging.shutdown()
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    end = min(time.monotonic() + SERVICE_RESTART_WAIT, deadline)
+    while True:
+        if device_lock.acquire(timeout=max(0.0, end - time.monotonic())):
+            if worker.idle():
+                break  # device_lock stays held: no print starts before the exec
+            device_lock.release()
+        if time.monotonic() >= end:
+            raise CommandError("busy")
+        time.sleep(0.2)
+    try:
+        logger.warning("Restarting service process on MSS command")
+        logging.shutdown()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    except BaseException:
+        device_lock.release()  # exec failed: printing goes on in this process
+        raise
 
 
-def _test_print(request_id, size: tuple[int, int] | None = None) -> None:
+def _size_supported(printer, width: int, height: int) -> bool:
+    """The printer's label tables know the size (same lookup as the print path)."""
+    if isinstance(printer, BrotherQlPrinterConfig):
+        try:
+            brother.select_brother_label_size(*brother.DPI_600_UPSCALE.get((width, height), (width, height)))
+        except UnsupportedSizeError:
+            return False
+        return True
+    return (width, height) in tsc.TSC_LABEL_SIZES or (width, height) in tsc.MULTI_COLUMN_SIZES
+
+
+def _test_print(request_id, size: tuple[int, int] | None = None, deadline: float | None = None) -> None:
     """Print a service-made label through the normal print path; no printHistory, no confirmPrint.
 
     Size: the command's `width` / `height` (MSS knows the loaded label), else the
     last printed job's, else DEFAULT_TEST_SIZE. An unknown size fails with
-    `unsupported_size:WxH` like a real job.
+    `unsupported_size:WxH` like a real job. Not started within TEST_PRINT_WAIT
+    -> cancelled (never prints later); started -> waited for up to the deadline.
     """
     cfg = runtime.config
+    if deadline is None:
+        deadline = time.monotonic() + COMMAND_BUDGET
     width, height = size or consumables.last_job_size() or DEFAULT_TEST_SIZE[cfg.printer.type]
+    if not _size_supported(cfg.printer, width, height):
+        raise CommandError(f"unsupported_size:{width}x{height}")
     label_img = imaging.text_label(width, height, [
         "TEST",
         cfg.mqtt.topic,
@@ -211,6 +298,7 @@ def _test_print(request_id, size: tuple[int, int] | None = None) -> None:
     ])
     done = threading.Event()
     outcome: dict = {}
+    claim = worker.JobClaim()
 
     def on_done(error: Exception | None) -> None:
         outcome["error"] = error
@@ -224,8 +312,12 @@ def _test_print(request_id, size: tuple[int, int] | None = None) -> None:
         'msg_rx': {'width': width, 'height': height},
         'image_data': (label_img, imaging.to_bitmap_bytes(label_img)),
         'on_done': on_done,
+        'claim': claim,
     })
-    if not done.wait(TEST_PRINT_WAIT):
-        raise CommandError(f"test print not finished within {TEST_PRINT_WAIT:.0f} s")
+    if not done.wait(min(TEST_PRINT_WAIT, _remaining(deadline))):
+        # Not started yet: cancel, so the label never prints after MSS got `error`.
+        # Already printing: give it the rest of the budget.
+        if claim.cancel() or not done.wait(_remaining(deadline)):
+            raise CommandError(f"test print not finished within {TEST_PRINT_WAIT:.0f} s")
     if outcome["error"] is not None:
         raise CommandError(worker.failure_note(outcome["error"]))
