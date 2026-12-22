@@ -381,19 +381,20 @@ def read_extended(address: str, port: int, timeout: float = ESC_S_TIMEOUT) -> by
 
 
 def _fail_unless_esc_q_error(code: int, address: str, port: int) -> None:
-    """An ESC!S error fails the round only if ESC!? doesn't show one too.
+    """An ESC!S error fails the round unless ESC!? shows the same error bits.
 
     Every label of the round passed its ESC!? check, so an error ESC!? also
     shows (paper out right after the last label) came after them: the labels
     stay confirmed and the status snapshot reports the error. Only an error
     ESC!? can't see (TC300 without ribbon: ESC!? 0x00, ESC!S "E@@@") means
-    nothing of the round printed. ESC!? unanswered -> the round fails.
+    nothing of the round printed -- also when ESC!? shows another error (head
+    opened after the round). ESC!? unanswered -> the round fails.
     """
     try:
         esc_q = query_status(address, port)
     except OSError:
         raise PrinterStatusError(code, "post_print") from None
-    if esc_q & STATUS_ERROR_MASK:
+    if not code & ~esc_q & STATUS_ERROR_MASK:
         logger.warning("ESC!S error %s also on ESC!? (0x%02x): it came after the round's labels, they stay confirmed",
                        describe_status(code), esc_q)
         return

@@ -335,3 +335,17 @@ def test_error_after_the_last_label_seen_by_esc_q_fails_nothing(tsc_config, fake
     assert _wait(lambda: confirms)
     time.sleep(0.2)
     assert confirms == [(["q0", "q1", "q2"], 1, None, False)]
+
+
+@pytest.mark.parametrize("pre_code, skipped", [(0x01, True), (0x10, False)])
+def test_only_an_esc_q_error_mid_round_skips_the_round_esc_s(tsc_config, fake_tsc, monkeypatch, pre_code, skipped):
+    from printer_service.printers import tsc
+    confirms = _record_confirms(monkeypatch)
+    fake_tsc.ext = b"E@@@"  # ribbon missing all along, ESC!? 0x00
+    jobs = [_job_id(584, 280, "u", f"p{i}") for i in range(3)]
+    worker._finish_round([worker._Outcome(jobs, printed=2, error=tsc.PrinterStatusError(pre_code, "pre_print"))])
+    esc_s = sum(r.count(b"\x1b!S") for r in fake_tsc.raw)
+    if skipped:  # head opened at copy 3: copies 1-2 stand
+        assert esc_s == 0 and confirms[0][:2] == (["p0", "p1"], 1)
+    else:  # a pause says nothing about the ribbon: ESC!S decides, the round fails
+        assert esc_s >= 1 and not any(status == 1 for _ids, status, *_ in confirms)
