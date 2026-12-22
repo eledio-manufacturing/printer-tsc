@@ -106,7 +106,7 @@ Printer support:
 | | TSC (TCP) | Brother QL over USB | Brother QL over network (`tcp://`) |
 |---|---|---|---|
 | Printing, `confirmPrint` | yes | yes | yes — the printer sends no status back, so every sent job is confirmed as printed |
-| Status (`reachable`, `flags`) | `ESC!?` + errors from `ESC!S` | `brother_ql` status over USB | **no** — the snapshot stays `reachable: false`, `flags: []`, so MSS shows it as Offline |
+| Status (`reachable`, `flags`) | `ESC!?` + errors from `ESC!S` | `brother_ql` status over USB | `reachable` only: a TCP connect to the print port (default 9100, nothing is sent); `flags` stay `[]` (printer errors are not visible) |
 | `warnings` | `ESC!S` (firmware A2.08 EZD+ only) | `[]` | `[]` |
 | `model` / `serial` / `firmware` | `GETSETTING$` | `model` from config, others `null` | same |
 | `counters.labelsTotal`, `mileageM` | yes (if the printer answers) | `null` | `null` |
@@ -205,7 +205,7 @@ sequenceDiagram
 | `type` | `tsc` or `brother_ql` (config) |
 | `model`, `serial`, `firmware` | TSC `OUT "";GETSETTING$("SYSTEM","INFORMATION","MODEL"/"SERIAL"/"VERSION")` (`GETSETTING$` only returns data when wrapped in `OUT`), queried the first time the printer answers after a service start and in later detailed probes (after a print, `refresh_status`) until each is read; until then, and after a missed answer, the last known value from the state file. A key the printer doesn't answer 3 times in a row is `null` (if never known) and not asked again until restart (TC300 fw 2.13 on `tsc_03`: no serial). Brother: `model` from config, `serial` / `firmware` / `statusCode` `null` |
 | `statusCode` | raw `ESC!?` byte (TSC) |
-| `flags` | decoded error/state keys, worst first. TSC: `ESC!?` bits plus the errors of `ESC!S` (byte #4 A `out_of_paper`, B `paper_jam`, D / H `out_of_ribbon`, `` ` `` `head_opened`; byte #3 errors and a byte #1 "E" without a cause `other_error`). The TC300 (fw 2.13, `tsc_03`) with the ribbon missing reports only `ESC!S` "E@@@" → `other_error`; the same check runs after every print, so such a job fails with note `other_error` instead of being confirmed. Brother: normalized keys, see Brother mapping below. During a printer restart (§8) the snapshot is `reachable: false, flags: ["restarting"]` until the printer answers or the restart times out |
+| `flags` | decoded error/state keys, worst first. TSC: `ESC!?` bits plus the errors of `ESC!S` (byte #4 A `out_of_paper`, B `paper_jam`, D / H `out_of_ribbon`, `` ` `` `head_opened`; byte #3 errors and a byte #1 "E" without a cause `other_error`). The TC300 (fw 2.13, `tsc_03`) with the ribbon missing reports only `ESC!S` "E@@@" → `other_error`; the same check runs once after every print batch (after its last label), so such a batch fails with note `other_error` instead of being confirmed. `ESC!S` is rate-limited, because the TC300 hung when polled with `ESC!S` every 10 s: it is read on `refresh_status`, once when the `ESC!?` error bits change, after a print batch / reconnect if the last read is 60 s old, and while in error at most every 5 min; in between the last `ESC!S` errors and `warnings` are kept. An `ESC!S`-only error therefore clears in the snapshot after the next print, `refresh_status` or within 5 min. A due `ESC!S` without a valid answer keeps the last errors (no false roll change). Brother: normalized keys, see Brother mapping below. During a printer restart (§8) the snapshot is `reachable: false, flags: ["restarting"]` until the printer answers or the restart times out |
 | `warnings` | TSC `ESC!S` status byte #2: `paper_low`, `ribbon_low` |
 | `since` | time the current `reachable` + `flags` combination first appeared |
 | `counters.labelsTotal` | TSC `OUT "";GETSETTING$("SYSTEM","RECORD","LABEL COUNTER")` (lifetime), read with `mileageM` at most every 10 min and only after a print or on `refresh_status` / startup — the heartbeat sends only `ESC!?` (the TC300 hung when every heartbeat sent the extra queries). Last known value while the printer doesn't answer, also across a service restart |
@@ -328,7 +328,7 @@ POST /api/confirmPrint?id=266&status=2&note=paper_jam
 
 | `note` | Source |
 |---|---|
-| `head_opened`, `paper_jam`, `out_of_paper`, `out_of_ribbon`, `pause`, `other_error` | TSC status before or after the print (`PrinterStatusError`). A printer paused before the job is sent fails with `pause`; a pause after sending is confirmed as printed (the label prints on resume). |
+| `head_opened`, `paper_jam`, `out_of_paper`, `out_of_ribbon`, `pause`, `other_error` | TSC status before or after the print (`PrinterStatusError`). A printer paused before the job is sent fails with `pause`; a pause after sending is confirmed as printed (the label prints on resume). `ESC!S` is checked once per batch, after its last label: an `ESC!S` error fails every copy of the batch (none is known to have printed), while an `ESC!?` error at copy k leaves copies 1..k-1 confirmed. |
 | `unreachable` | TSC socket error / no status reply; Brother turned off or not found |
 | `image_fetch_failed` | image download / conversion failed |
 | `unsupported_size:WxH` | no TSC / Brother command for the dimensions (pixels) |
@@ -349,6 +349,8 @@ The service subscribes to `<topicName>/cmd` and replies on `<topicName>/result`.
 
 - Commands must be published **non-retained** (QoS 1). The service ignores retained commands: a retained `restart` would repeat on every reconnect.
 - `status`: `received` right after the command is accepted, then `ok` or `error` (with `error` text). Invalid JSON, a missing `request_id` or an unknown `cmd` give `error` without `received`.
+- One command runs at a time: a command arriving while another one runs gets `error` `busy` without `received`. A `request_id` the service has already seen (QoS 1 redelivery) is ignored, no reply.
+- The final result comes within 23 s of the command's arrival (one budget for all waits), under the 25 s MSS deadline. Errors are keys MSS translates (§10.6): `busy`, `unreachable`, `restart_timeout`, `unsupported_size:WxH` and the §7 note keys; only invalid commands and "test print not finished within 20 s" are plain text.
 - MSS waits in the mutation (§10.4): no `received` within 5 s = service not running; `received` without a final result before the deadline = "odesláno, výsledek neznámý".
 
 ```mermaid
@@ -380,10 +382,10 @@ sequenceDiagram
 
 | `cmd` | Behaviour | Final result within |
 |---|---|---|
-| `restart` | TSC: `ESC!C` (restart without AUTO.BAS; `ESC!R` is never used, it deletes files downloaded to printer memory). Brother: USB reset. Waits for a running print to release the printer; `error` "printer busy printing" after 15 s. Then publishes `/status` with `flags: ["restarting"]`, probes every 2 s and sends `ok` once the printer answers again (an answer in the first 6 s counts only after the printer was seen down). No answer within 20 s → `error` `restart_timeout` and the status becomes plain unreachable. Print jobs wait for the restart to end. TC300 on `tsc_03` is back ~6 s after `ESC!C`; one of three restarts never came back and needed a power cycle. | ≤ 20 s (≤ 35 s after a running print) |
-| `restart` + `"target": "service"` | restarts the service process. Only `received` is sent; the new process publishes `/service` with a new `ts`. | `received` only |
-| `test_print` | prints a service-made text label (topic, model, time) through the normal print path. Size: optional `"width"` / `"height"` in px in the command (both or none; MSS can send the size of the loaded label, e.g. after a roll change to another label), else the last printed job's, else 584×280 px (TSC) / 696×271 px (Brother) when the service has printed nothing yet. Creates no `printHistory` row and sends no confirm (§11 decision 9). A failure gives `error` with a note key (§7), or "test print not finished within 20 s". | ≤ 20 s |
-| `refresh_status` | immediate status probe + publish of `/status`, then `ok` | ≤ 15 s |
+| `restart` | TSC: `ESC!C` (restart without AUTO.BAS; `ESC!R` is never used, it deletes files downloaded to printer memory). Brother: USB reset. Waits for a running print to release the printer; `error` `busy` after 5 s. Printer not answering / Brother not on USB → `error` `unreachable`. Then publishes `/status` with `flags: ["restarting"]`, probes every 2 s and sends `ok` once the printer answers again (an answer in the first 6 s counts only after the printer was seen down). No answer within 20 s (or by the end of the 23 s budget) → `error` `restart_timeout` and the status becomes plain unreachable. Print jobs wait for the restart to end. TC300 on `tsc_03` is back ~6 s after `ESC!C`; one of three restarts never came back and needed a power cycle. | ≤ 23 s |
+| `restart` + `"target": "service"` | restarts the service process once no print job is queued or printing, so no label is cut off and no job is lost. Only `received` is sent; the new process publishes `/service` with a new `ts`. Print jobs pending when the command arrives → `error` `busy` without `received`; still pending 10 s after `received` → `error` `busy` (MSS has returned `RECEIVED` by then). | `received` only |
+| `test_print` | prints a service-made text label (topic, model, time) through the normal print path. Size: optional `"width"` / `"height"` in px in the command (both or none, integers 1..2218 = the largest side of any known label size; MSS can send the size of the loaded label, e.g. after a roll change to another label), else the last printed job's, else 584×280 px (TSC) / 696×271 px (Brother) when the service has printed nothing yet. A size the printer has no command for → `error` `unsupported_size:WxH`. Creates no `printHistory` row and sends no confirm (§11 decision 9). A failure gives `error` with a note key (§7), or "test print not finished within 20 s" — the label is then cancelled and never prints later (one already printing is waited for until the budget ends). | ≤ 23 s |
+| `refresh_status` | immediate status probe (always with `ESC!S`) + publish of `/status`, then `ok`; `error` `busy` if a print keeps the printer busy for 15 s (the last known state is published) | ≤ 15 s |
 
 ## 9. Config changes
 
@@ -773,7 +775,7 @@ Shared `sendPrinterCommand(printer, cmd, extra?)` in `printerStatus.service.ts`,
 2. Connect (as §10.3), register the `message` handler, `subscribeAsync("<topicName>/result", {qos: 1})`. SUBACK 128 → `GraphQLError("Chybí oprávnění na MQTT topic …/result", {extensions: {code: "EXTERNAL_ERROR"}})`.
 3. `requestId = randomUUID()`; `publishAsync("<topicName>/cmd", JSON.stringify({request_id: requestId, cmd, ...extra}), {qos: 1, retain: false})` — awaits the broker's PUBACK.
 4. Ignore results with another `request_id`.
-5. Wait for `received` up to `PRINTER_RECEIVED_TIMEOUT_MS = 5_000` after the publish. None → `{status: NO_RESPONSE}`. An `error` before `received` (invalid command) → `{status: ERROR, error}`.
+5. Wait for `received` up to `PRINTER_RECEIVED_TIMEOUT_MS = 5_000` after the publish. None → `{status: NO_RESPONSE}`. An `error` before `received` (invalid command, or `busy`: another command running / print jobs pending for a service restart) → `{status: ERROR, error}`.
 6. `restart` with `target: "service"` → return `{status: RECEIVED}` right after `received`.
 7. Otherwise wait for `ok` / `error` until the deadline: `ok` → `OK`, `error` → `ERROR` with `error`; deadline → `RECEIVED`.
 8. `finally`: unsubscribe, `endAsync()`.
@@ -785,7 +787,7 @@ Shared `sendPrinterCommand(printer, cmd, extra?)` in `printerStatus.service.ts`,
 | `testPrint(id)` | `{cmd: "test_print"}` |
 | `refreshPrinterStatus(id)` | `{cmd: "refresh_status"}`; the FE refetches `getPrinterStatuses` after `OK` |
 
-Unknown printer id → `GraphQLError("Printer with ID … not found", {extensions: {code: "NOT_FOUND"}})`, as `updatePrinter`. The service-side times (§8) fit the deadline except a slow `test_print` (up to 20 s plus connect), which then ends as `RECEIVED`.
+Unknown printer id → `GraphQLError("Printer with ID … not found", {extensions: {code: "NOT_FOUND"}})`, as `updatePrinter`. The service-side times (§8) fit the deadline: every final result comes within 23 s of the command reaching the service.
 
 ### 10.5 Derived status for the FE
 
@@ -818,7 +820,7 @@ One FE map (e.g. `FE/src/pages/printers/printerKeys.ts`) used for `flags`, `warn
 | `restarting` | flag (with `reachable: false`) | `info` | Restartuje se |
 | `pause` | flag, note (TSC) | `info` | Pozastaveno |
 | `head_opened` | flag, note | TSC `info`, Brother `warning` | TSC: Otevřená hlava; Brother: Otevřený kryt |
-| `busy` | flag (Brother) | `info` | Zaneprázdněna |
+| `busy` | flag (Brother); command `error` (another command running, print in progress) | `info` | Zaneprázdněna; command: Tiskárna je zaneprázdněná, zkuste to znovu |
 | `paper_low` | warning (TSC) | `warning` | Docházejí štítky |
 | `ribbon_low` | warning (TSC) | `warning` | Dochází páska |
 | `out_of_paper` | flag, note | `danger` | Došly štítky |
@@ -828,10 +830,10 @@ One FE map (e.g. `FE/src/pages/printers/printerKeys.ts`) used for `flags`, `warn
 | `cutter_jam` | flag, note (Brother) | `danger` | Zaseknutý nůž |
 | `communication_error` | flag, note (Brother) | `danger` | Chyba komunikace |
 | `other_error` | flag, note | `danger` | Chyba tiskárny (zkontrolujte pásku) — the TC300 reports a missing ribbon only this way |
-| `unreachable` | note | `danger` | Tiskárna nedostupná |
+| `unreachable` | note; command `error` (restart) | `danger` | Tiskárna nedostupná |
 | `image_fetch_failed` | note | `danger` | Nepodařilo se stáhnout štítek |
 | `restart_timeout` | command `error` (restart) | `danger` | Tiskárna po restartu nenaběhla, zkontrolujte napájení |
-| `unsupported_size:WxH` | note | `danger` | Nepodporovaný rozměr W×H px |
+| `unsupported_size:WxH` | note; command `error` (test_print) | `danger` | Nepodporovaný rozměr W×H px |
 | `image_size_mismatch` | note | `danger` | Štítek má jiný rozměr než tiskárna |
 | `head_closed` | `lastMediaChange.cause` | — | Zavřena hlava |
 | `paper_restored` | `lastMediaChange.cause` | — | Doplněny štítky |
@@ -927,7 +929,7 @@ Page `/printer/:id` (`PrintHistory.tsx`): switch to `printJobs` (paginated by jo
 
 1. Transport: MQTT topics (no REST endpoints). MSS reads retained statuses on demand (no persistent subscriber).
 2. Toner / office printers: separate service, not implemented now.
-3. Brother QL: deployed printers are USB only. Network (`tcp://`) Brother printing works, but without status (shown Offline), restart or confirm of real success (§4).
+3. Brother QL: deployed printers are USB only. Network (`tcp://`) Brother printing works, but with `reachable` only from a TCP connect (no flags), without restart and without confirm of real success (§4).
 4. Last Will on `<topicName>/service`, not on `/status` (the will is fixed at CONNECT and would overwrite the last heartbeat); `serviceOnline` lives only on `/service`.
 5. `note` and `flags` are English keys; MSS translates (§10.6).
 6. Naming follows MSS: `topicName`, `PrintHistory`, `PrintState`, `Tag` severities; commands follow the O2 SIM worker (`<topicName>/result`, `request_id`, `status: received|ok|error`).
