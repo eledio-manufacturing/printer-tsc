@@ -13,7 +13,6 @@ import paho.mqtt.client as mqtt_client
 
 from printer_service import commands, consumables, mqtt, runtime, status, test_preview, worker
 from printer_service.config import AppConfig, get_config
-from printer_service.printers import device_lock
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s %(message)s'
 LOG_DATEFMT = '%Y-%m-%d %H:%M:%S'
@@ -42,10 +41,11 @@ def _configure_file_logging(config: AppConfig) -> None:
     logger.info("File logging enabled: %s", log_path)
 
 
-# Shutdown: how long a running print may finish before the disconnect, and how
-# long the MQTT loop gets to stop (paho keeps reconnecting during a broker
-# outage, overriding disconnect()) before the process exits anyway.
-SHUTDOWN_PRINT_WAIT = 10.0
+# Shutdown: how long received print jobs may finish (print, count, confirmPrint)
+# before the disconnect, and how long the MQTT loop gets to stop (paho keeps
+# reconnecting during a broker outage, overriding disconnect()) before the
+# process exits anyway.
+SHUTDOWN_PRINT_WAIT = 30.0
 SHUTDOWN_GRACE = 5.0
 SHUTDOWN_RETRY = 0.5
 
@@ -62,9 +62,13 @@ def _make_shutdown_handler(client, on_stopped=None):
     any two bytecodes, possibly while that thread (the paho loop) holds
     status._lock or a paho lock, and taking them again there would deadlock
     until SIGKILL. A shutdown thread does the publish + disconnect: it first
-    waits up to SHUTDOWN_PRINT_WAIT for a running print (device_lock, kept so no
-    new one starts), then calls disconnect() until the loop ends, and exits the
-    process after SHUTDOWN_GRACE. A second signal exits at once.
+    stops the print job intake (new jobs are refused, lost as when the service
+    is down) and waits up to SHUTDOWN_PRINT_WAIT until the worker is idle --
+    received jobs printed, counted and confirmed, so no BITMAP is cut and no
+    printed label stays unconfirmed. Waiting for device_lock instead blocked
+    the worker's own post-print check and lost the confirmPrint. Then it calls
+    disconnect() until the loop ends, and exits the process after
+    SHUTDOWN_GRACE. A second signal exits at once.
     """
     stop = threading.Event()
     received: list[int] = []
@@ -72,8 +76,12 @@ def _make_shutdown_handler(client, on_stopped=None):
     def shutdown():
         stop.wait()
         logger.info("Shutting down (signal %s)", received[0] if received else "?")
-        if not device_lock.acquire(timeout=SHUTDOWN_PRINT_WAIT):
-            logger.warning("Print still running after %.0f s, shutting down anyway", SHUTDOWN_PRINT_WAIT)
+        worker.stop_intake()
+        end = time.monotonic() + SHUTDOWN_PRINT_WAIT
+        while not worker.idle() and time.monotonic() < end:
+            time.sleep(0.1)
+        if not worker.idle():
+            logger.warning("Print jobs still pending after %.0f s, shutting down anyway", SHUTDOWN_PRINT_WAIT)
         status.publish_service(online=False)
         client.disconnect()
         if on_stopped:

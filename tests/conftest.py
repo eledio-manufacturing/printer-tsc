@@ -177,6 +177,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "_intake", threading.Condition())
     monkeypatch.setattr(worker, "_intake_open", True)
     monkeypatch.setattr(worker, "_intake_active", 0)
+    monkeypatch.setattr(worker, "_intake_stopped", False)
 
 
 @pytest.fixture

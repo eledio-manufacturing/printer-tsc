@@ -23,6 +23,9 @@ def message_handle(client, config: AppConfig, message):
     # (bad JSON, missing "url", non-numeric width) must not stop printing for everyone.
     try:
         _handle_message(config, message)
+    except worker.IntakeStopped:
+        # Lost like any job published while the service is down (print topic QoS 0).
+        logger.warning("Service shutting down, print job not accepted: %r", message.payload[:500])
     except Exception:
         logger.exception("Failed to handle MQTT message: %r", message.payload[:500])
 

@@ -29,15 +29,22 @@ print_queue: queue.Queue = queue.Queue()
 _intake = threading.Condition()
 _intake_open = True
 _intake_active = 0
+_intake_stopped = False  # shutdown: new print jobs are refused (IntakeStopped)
+
+
+class IntakeStopped(Exception):
+    """The service is shutting down; the print job is not accepted."""
 
 
 @contextlib.contextmanager
 def intake():
-    """Wrap receiving one print job (fetch + put). Waits while intake is closed."""
+    """Wrap receiving one print job (fetch + put). Waits while intake is closed; raises IntakeStopped on shutdown."""
     global _intake_active
     with _intake:
-        while not _intake_open:
+        while not _intake_open and not _intake_stopped:
             _intake.wait()
+        if _intake_stopped:
+            raise IntakeStopped()
         _intake_active += 1
     try:
         yield
@@ -71,6 +78,14 @@ def open_intake() -> None:
     global _intake_open
     with _intake:
         _intake_open = True
+        _intake.notify_all()
+
+
+def stop_intake() -> None:
+    """Shutdown: refuse every new print job (also those waiting on a closed intake)."""
+    global _intake_stopped
+    with _intake:
+        _intake_stopped = True
         _intake.notify_all()
 
 

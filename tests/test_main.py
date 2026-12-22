@@ -5,8 +5,7 @@ import time
 import pytest
 
 import main
-from printer_service import status
-from printer_service.printers import device_lock
+from printer_service import status, worker
 
 from conftest import TOPIC
 
@@ -30,8 +29,6 @@ def exits(monkeypatch):
     monkeypatch.setattr(main, "SHUTDOWN_RETRY", 0.05)
     yield calls
     time.sleep(0.5)  # let the shutdown thread reach its (fake) exit
-    if device_lock.locked():  # in production the process is gone with it
-        device_lock.release()
 
 
 def _wait(cond, timeout=2.0):
@@ -86,7 +83,7 @@ def test_shutdown_waits_for_running_print(client, exits, monkeypatch):
     monkeypatch.setattr(main, "SHUTDOWN_PRINT_WAIT", 5.0)
     published = []
     client.disconnect = lambda: None
-    with device_lock:  # a BITMAP is being sent
+    with worker.intake():  # a print job in progress
         main._make_shutdown_handler(client)(15, None)
         time.sleep(0.3)
         published.extend(client.on(f"{TOPIC}/service"))
@@ -98,9 +95,47 @@ def test_shutdown_waits_for_running_print(client, exits, monkeypatch):
 def test_second_signal_exits_at_once(client, exits, monkeypatch):
     monkeypatch.setattr(main, "SHUTDOWN_PRINT_WAIT", 5.0)
     client.disconnect = lambda: None
-    with device_lock:  # first shutdown stuck waiting for a print
+    with worker.intake():  # first shutdown stuck waiting for a print job
         handler = main._make_shutdown_handler(client)
         handler(15, None)
         with pytest.raises(_Exited):
             handler(15, None)
     assert exits[0] == 128 + 15
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_sigterm_during_print_confirms_the_label_before_exit(client, tsc_config, fake_tsc, print_worker, exits,
+                                                             monkeypatch):
+    """The shutdown used to keep device_lock: the worker's post-print check then blocked and the
+    printed label was never confirmed."""
+    from PIL import Image
+    from printer_service.printers import tsc
+    monkeypatch.setattr(main, "SHUTDOWN_PRINT_WAIT", 10.0)
+    events = []
+    monkeypatch.setattr(worker, "confirm_all", lambda ids, status, note=None: events.append(("confirm", list(ids), status)))
+    client.disconnect = lambda: events.append(("disconnect",))
+    handler = main._make_shutdown_handler(client)
+    real = tsc.print_batch
+
+    def print_batch(*a, **k):
+        handler(15, None)  # SIGTERM while the BITMAP is being sent
+        time.sleep(0.3)
+        return real(*a, **k)
+
+    monkeypatch.setattr(tsc, "print_batch", print_batch)
+    img = Image.new("1", (584, 280), 1)
+    print_worker.put({"url": "sig", "width": 584, "height": 280, "print_id": "p1", "msg_rx": {"width": 584, "height": 280},
+                      "image_data": (img, b"\x00" * tsc.bitmap_byte_count(584, 280))})
+    assert _wait(lambda: exits, 15)
+    assert len(fake_tsc.prints) == 1
+    assert events[0] == ("confirm", ["p1"], 1)  # confirmed before the disconnect / exit
+    assert ("disconnect",) in events[1:]
+
+
+def test_print_job_refused_after_shutdown_started(tsc_config):
+    from types import SimpleNamespace
+    from printer_service import mqtt
+    worker.stop_intake()
+    mqtt.message_handle(None, tsc_config, SimpleNamespace(
+        retain=False, payload=b'{"url": "https://x/y.png", "width": 584, "height": 280}'))
+    assert worker.print_queue.unfinished_tasks == 0
