@@ -43,7 +43,7 @@ class LoggingConfig(BaseModel):
     def _valid_level(cls, v):
         # setLevel() raises on an unknown name at startup; fail in config validation instead.
         level = str(v).upper()
-        if level not in logging.getLevelNamesMapping():
+        if level not in ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'):
             raise ValueError(f"invalid logging level {v!r}, expected one of DEBUG, INFO, WARNING, ERROR, CRITICAL")
         return level
 
