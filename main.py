@@ -1,9 +1,11 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 import logging
+import os
 import signal
 import ssl
 import threading
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -11,6 +13,7 @@ import paho.mqtt.client as mqtt_client
 
 from printer_service import commands, consumables, mqtt, runtime, status, test_preview, worker
 from printer_service.config import AppConfig, get_config
+from printer_service.printers import device_lock
 
 LOG_FORMAT = '%(asctime)s %(levelname)-8s %(message)s'
 LOG_DATEFMT = '%Y-%m-%d %H:%M:%S'
@@ -39,6 +42,14 @@ def _configure_file_logging(config: AppConfig) -> None:
     logger.info("File logging enabled: %s", log_path)
 
 
+# Shutdown: how long a running print may finish before the disconnect, and how
+# long the MQTT loop gets to stop (paho keeps reconnecting during a broker
+# outage, overriding disconnect()) before the process exits anyway.
+SHUTDOWN_PRINT_WAIT = 10.0
+SHUTDOWN_GRACE = 5.0
+SHUTDOWN_RETRY = 0.5
+
+
 def _make_shutdown_handler(client, on_stopped=None):
     """SIGTERM/SIGINT: publish serviceOnline false, then disconnect cleanly.
 
@@ -50,7 +61,10 @@ def _make_shutdown_handler(client, on_stopped=None):
     The handler itself only sets an event: it runs on the main thread between
     any two bytecodes, possibly while that thread (the paho loop) holds
     status._lock or a paho lock, and taking them again there would deadlock
-    until SIGKILL. A shutdown thread does the publish + disconnect.
+    until SIGKILL. A shutdown thread does the publish + disconnect: it first
+    waits up to SHUTDOWN_PRINT_WAIT for a running print (device_lock, kept so no
+    new one starts), then calls disconnect() until the loop ends, and exits the
+    process after SHUTDOWN_GRACE. A second signal exits at once.
     """
     stop = threading.Event()
     received: list[int] = []
@@ -58,16 +72,27 @@ def _make_shutdown_handler(client, on_stopped=None):
     def shutdown():
         stop.wait()
         logger.info("Shutting down (signal %s)", received[0] if received else "?")
+        if not device_lock.acquire(timeout=SHUTDOWN_PRINT_WAIT):
+            logger.warning("Print still running after %.0f s, shutting down anyway", SHUTDOWN_PRINT_WAIT)
         status.publish_service(online=False)
         client.disconnect()
         if on_stopped:
             on_stopped()
+        # During a broker outage paho's reconnect overrides the disconnect and
+        # loop_forever() never returns: keep asking, then exit.
+        end = time.monotonic() + SHUTDOWN_GRACE
+        while time.monotonic() < end:
+            time.sleep(SHUTDOWN_RETRY)
+            client.disconnect()
+        logger.warning("MQTT loop did not stop within %.0f s, exiting", SHUTDOWN_GRACE)
+        logging.shutdown()
+        os._exit(0)
 
     threading.Thread(target=shutdown, name="shutdown", daemon=True).start()
 
     def handler(signum, frame):
         if received:  # a second signal may land inside the first one's stop.set()
-            return
+            os._exit(128 + signum)  # second signal: exit now (takes no lock)
         received.append(signum)
         stop.set()
     return handler
