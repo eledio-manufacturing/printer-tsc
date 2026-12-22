@@ -1,6 +1,9 @@
 import logging
+import re
 import socket
 import time
+
+from printer_service.printers import UnsupportedSizeError
 
 logger = logging.getLogger(__name__)
 
@@ -21,13 +24,29 @@ STATUS_BITS = {
 STATUS_ERROR_MASK = 0x01 | 0x02 | 0x04 | 0x08 | 0x80
 STATUS_PAUSE = 0x10
 
+# Flag keys worst first (MSS Tag severity: danger before info), used to order the
+# comma-joined confirmPrint note and the status snapshot's flags.
+FLAG_ORDER = ["out_of_paper", "out_of_ribbon", "paper_jam", "other_error", "head_opened", "pause", "printing"]
+
+
+def status_flags(code: int, include_printing: bool = True) -> list[str]:
+    """Decode an ESC!? status byte into flag keys, worst first."""
+    names = {name for bit, name in STATUS_BITS.items() if code & bit}
+    if not include_printing:
+        names.discard("printing")
+    return [name for name in FLAG_ORDER if name in names]
+
+
+class BitmapSizeError(ValueError):
+    """Downloaded label image doesn't match the pixel size the job declares (note image_size_mismatch)."""
+
 
 class PrinterStatusError(RuntimeError):
     """Print failed due to a detected printer status, not just a socket error.
 
     Carries the raw status byte so callers can branch on the specific reason
     (out_of_paper vs paper_jam vs head_opened, ...) instead of only knowing
-    "it failed" — e.g. to map to a dedicated confirmPrint status code later.
+    "it failed" — mapped to the normalized confirmPrint note by worker.failure_note.
     """
 
     def __init__(self, code: int, phase: str):
@@ -116,6 +135,25 @@ def select_print_command(data):
     )
 
 
+def _mm(value: str) -> float | int:
+    num = float(value)
+    return int(num) if num.is_integer() else num
+
+
+def media_of(size: str, gap: str) -> dict:
+    """TSPL SIZE / GAP arguments ("50 mm,25 mm", "3 mm,0") -> lastMedia dict in mm."""
+    width, height = (re.match(r"\s*([\d.]+)", part).group(1) for part in size.split(","))
+    gap_mm = re.match(r"\s*([\d.]+)", gap).group(1)
+    return {"widthMm": _mm(width), "heightMm": _mm(height), "gapMm": _mm(gap_mm)}
+
+
+def media_of_command(cmd_prefix: str) -> dict:
+    """lastMedia dict from a select_print_command() prefix."""
+    size = re.search(r"SIZE ([^\r\n]+)", cmd_prefix).group(1)
+    gap = re.search(r"GAP ([^\r\n]+)", cmd_prefix).group(1)
+    return media_of(size, gap)
+
+
 def describe_status(code: int) -> str:
     if code == 0:
         return "normal"
@@ -144,6 +182,9 @@ def send_and_verify(address: str, port: int, cmd: bytes, label_count: int, timeo
     unreachable both need a physical fix -- raise immediately instead of
     blocking the whole print queue waiting for it to clear, so the caller can
     give up the label and report the failure (with reason) to MSS right away.
+
+    Verifies with ESC!? only; the caller reads ESC!S once per worker round
+    (verify_after_print).
     """
     _send_and_verify_once(address, port, cmd, label_count, timeout)
 
@@ -193,6 +234,7 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
         s.close()
 
     code = 0x20  # assume still printing until polled otherwise
+    answered = False
     deadline = time.monotonic() + 2.0 + 1.5 * label_count
     while time.monotonic() < deadline:
         time.sleep(0.25)
@@ -203,10 +245,16 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
             # actively printing -- keep polling until the outer deadline
             # instead of treating an ordinary mid-print disconnect as fatal.
             continue
+        answered = True
         # Pause reports 0x10 without the printing bit, so a mid-job pause used to end
         # the poll and confirm silently. Keep polling: the operator may resume in time.
         if not (code & (0x20 | STATUS_PAUSE)):
             break
+    if not answered:
+        # No poll answered at all: the TC300 hang (network stack dead) starts like
+        # this right after a BITMAP. One last query with the full timeout, then the
+        # label counts as not printed (note unreachable) instead of confirmed.
+        code = query_status(address, port, timeout=timeout)
     if code & STATUS_ERROR_MASK:
         raise PrinterStatusError(code, "post_print")
     if code & 0x20:
@@ -217,27 +265,298 @@ def _send_and_verify_once(address: str, port: int, cmd: bytes, label_count: int,
         logger.warning("TSC printer paused after job sent; label confirmed, prints on resume")
 
 
-def poll_health(address: str, port: int, interval: float = 60.0) -> None:
-    """Background loop logging printer status changes, independent of print jobs.
+# ESC!S status byte #2 (warning) bits, firmware A2.08 EZD+ only.
+WARNING_BITS = {
+    0x01: "paper_low",
+    0x02: "ribbon_low",
+}
 
-    TODO: log-only means status changes are only visible to someone tailing the
-    log file — no live sink. Wire up a real notification path once one exists
-    (e.g. MQTT publish to a status topic on the already-open broker connection,
-    or POST to an MSS endpoint if one gets added).
+
+def warning_flags(byte2: int) -> list[str]:
+    return [name for bit, name in WARNING_BITS.items() if byte2 & bit]
+
+
+# ESC!S byte #4 (error) bits as ESC!? bits: A paper empty, B paper jam,
+# D ribbon empty, H ribbon jam, ` (0x60) print head open.
+EXT_ERROR4_BITS = {0x01: 0x04, 0x02: 0x02, 0x04: 0x08, 0x08: 0x08, 0x20: 0x01}
+EXT_MESSAGE_ERROR = 0x45  # byte #1 "E": printer error
+ESC_S_TIMEOUT = 0.5
+ESC_S_RETRY_DELAY = 0.3  # pause before verify_after_print asks an unanswered ESC!S again
+# verify_after_print's second ESC!S waits as long as ESC!?: a printer still busy
+# right after the last label must not fail (and reprint) a whole printed round.
+ESC_S_RETRY_TIMEOUT = 2.0
+
+# TSC capability memory: queries that never answered aren't retried on every
+# probe (each costs a socket timeout while holding device_lock). A query is
+# given up only after UNSUPPORTED_AFTER misses in a row while ESC!? answers:
+# tsc_03 once missed MODEL right after a print / service switch. Shared by the
+# status probes (status.py) and the post-print ESC!S check: one missed ESC!S
+# reply after a print used to switch that check off until restart.
+UNSUPPORTED_AFTER = 3
+_unsupported: set[str] = set()
+_misses: dict[str, int] = {}
+
+# Last valid ESC!S reply (4 status bytes) and the monotonic time of the last
+# ESC!S attempt, from the print path or a status probe. The status probe
+# reuses the reading instead of asking again (status.ESC_S_*_INTERVAL).
+_ext_last: bytes | None = None
+_ext_tried_at: float | None = None
+_ext_read_at: float | None = None  # monotonic time of the last valid ESC!S reply
+
+
+class ExtendedStatusUnsupported(OSError):
+    """The printer answered ESC!S with nothing valid (firmware before V6.29 EZ)."""
+
+
+def unsupported(name: str) -> bool:
+    """`name` was given up (UNSUPPORTED_AFTER misses in a row); don't ask again until restart."""
+    return name in _unsupported
+
+
+def mark_miss(address: str, port: int, name: str, what: str, timeout: float = ESC_S_TIMEOUT) -> None:
+    """Count a miss of `name`; stop asking after UNSUPPORTED_AFTER in a row.
+
+    A miss counts only if the printer still answers ESC!?: a hanging printer
+    stops answering everything, and remembering that as "unsupported" would
+    drop the query for good once it recovers.
     """
-    last = None
-    while True:
+    try:
+        query_status(address, port, timeout=timeout)
+    except OSError:
+        logger.debug("TSC %s query unanswered and ESC!? too; not counted", name)
+        return
+    _misses[name] = _misses.get(name, 0) + 1
+    if _misses[name] < UNSUPPORTED_AFTER:
+        logger.debug("TSC printer didn't answer %s (%d/%d)", what, _misses[name], UNSUPPORTED_AFTER)
+        return
+    logger.info("TSC printer doesn't answer %s, not asking again", what)
+    _unsupported.add(name)
+
+
+def mark_answered(name: str) -> None:
+    _misses.pop(name, None)
+
+
+def _miss_esc_s(address: str, port: int, e: OSError, timeout: float) -> None:
+    # Only firmware without ESC!S is given up: a printer that gave a valid reply
+    # and then misses is busy / slow, and giving up would switch the ribbon
+    # check off until restart.
+    if _ext_last is not None:
+        logger.debug("TSC ESC!S missed (%s), answered before: not counted", e)
+        return
+    mark_miss(address, port, "esc_s", f"ESC!S ({e}), errors from ESC!? only, no paper/ribbon low warnings", timeout)
+
+
+def _read_ext(address: str, port: int, timeout: float, count_miss: bool = True) -> bytes:
+    """ESC!S with the bookkeeping of read_extended; raises OSError when unanswered.
+
+    Any failure (invalid reply, socket error) counts as a miss (mark_miss, only
+    while ESC!? answers), so repeated failures end in "unsupported" instead of
+    an ESC!S on every probe. A valid reply is kept for last_extended().
+    """
+    global _ext_last, _ext_tried_at, _ext_read_at
+    _ext_tried_at = time.monotonic()
+    try:
+        ext = query_extended_status(address, port, timeout=timeout)
+    except OSError as e:
+        logger.info("TSC ESC!S due but unanswered: %s", e)
+        if count_miss:
+            _miss_esc_s(address, port, e, timeout)
+        raise
+    mark_answered("esc_s")
+    _ext_last = ext
+    _ext_read_at = time.monotonic()
+    return ext
+
+
+def read_extended(address: str, port: int, timeout: float = ESC_S_TIMEOUT) -> bytes | None:
+    """ESC!S status bytes, or None when unknown (given up, no / invalid reply, socket error).
+
+    Caller holds device_lock.
+    """
+    if unsupported("esc_s"):
+        return None
+    try:
+        return _read_ext(address, port, timeout)
+    except OSError:
+        return None
+
+
+def _fail_unless_esc_q_error(code: int, address: str, port: int) -> None:
+    """An ESC!S error fails the round unless ESC!? shows the same error bits.
+
+    Every label of the round passed its ESC!? check, so an error ESC!? also
+    shows (paper out right after the last label) came after them: the labels
+    stay confirmed and the status snapshot reports the error. Only an error
+    ESC!? can't see (TC300 without ribbon: ESC!? 0x00, ESC!S "E@@@") means
+    nothing of the round printed -- also when ESC!? shows another error (head
+    opened after the round). ESC!? unanswered -> the round fails as
+    unreachable (OSError), not as the ESC!S error: that may be a cached reading.
+    """
+    try:
+        esc_q = query_status(address, port)
+    except OSError as e:
+        raise OSError(f"no ESC!? reply to cross-check ESC!S error {describe_status(code)}: {e}") from e
+    if not code & ~esc_q & STATUS_ERROR_MASK:
+        logger.warning("ESC!S error %s also on ESC!? (0x%02x): it came after the round's labels, they stay confirmed",
+                       describe_status(code), esc_q)
+        return
+    raise PrinterStatusError(code, "post_print")
+
+
+def verify_after_print(address: str, port: int) -> None:
+    """Post-print ESC!S check, once per worker round; raises when the round must fail.
+
+    TC300 (fw 2.13) with the ribbon missing: ESC!? stays 0x00 while the
+    printer is in error and prints nothing; only ESC!S reports it.
+    An ESC!S error fails the round only when ESC!? shows none
+    (_fail_unless_esc_q_error).
+    An unanswered ESC!S is asked once more (ESC_S_RETRY_TIMEOUT); still unanswered, the round fails
+    if the last known reading shows an error (PrinterStatusError) or the
+    printer didn't answer at all (OSError -> unreachable). An empty / invalid
+    reply passes only from a printer that never gave a valid ESC!S reply in
+    this process (firmware without ESC!S, given up after UNSUPPORTED_AFTER
+    misses); from one that did, it counts as no answer. Caller holds device_lock.
+    """
+    if unsupported("esc_s"):
+        return
+    error: OSError | None = None
+    for attempt in range(2):
+        if attempt:
+            time.sleep(ESC_S_RETRY_DELAY)
         try:
-            code = query_status(address, port)
-            if code != last:
-                level = logger.warning if code & STATUS_ERROR_MASK else logger.info
-                level("TSC printer status: %s", describe_status(code))
-                last = code
+            ext = _read_ext(address, port, ESC_S_RETRY_TIMEOUT if attempt else ESC_S_TIMEOUT, count_miss=False)
         except OSError as e:
-            if last != "unreachable":
-                logger.warning("TSC printer unreachable: %s", e)
-                last = "unreachable"
-        time.sleep(interval)
+            error = e
+            continue
+        code = extended_error_code(ext)
+        if code & STATUS_ERROR_MASK:
+            _fail_unless_esc_q_error(code, address, port)
+        return
+    # One miss per round, however many attempts: two back-to-back misses used
+    # to give ESC!S up after one silent round and one more miss. A give-up here
+    # still lets the known-error / unreachable checks below decide this round.
+    _miss_esc_s(address, port, error, ESC_S_TIMEOUT)
+    known = extended_error_code(_ext_last) if _ext_last is not None else 0
+    if known & STATUS_ERROR_MASK:
+        _fail_unless_esc_q_error(known, address, port)
+        return
+    # query_extended_status turns a silent printer (read timeout) into
+    # ExtendedStatusUnsupported too; a printer that answered ESC!S before has it.
+    if not isinstance(error, ExtendedStatusUnsupported) or _ext_last is not None:
+        raise OSError(f"no ESC!S reply after print: {error}")
+
+
+def last_extended() -> tuple[bytes | None, float | None]:
+    """(last valid ESC!S status bytes, monotonic time of the last ESC!S attempt); None = never."""
+    return _ext_last, _ext_tried_at
+
+
+def extended_read_at() -> float | None:
+    """Monotonic time of the last valid ESC!S reply (print path or probe); None = never."""
+    return _ext_read_at
+
+
+def extended_error_code(ext: bytes) -> int:
+    """Errors of the 4 ESC!S status bytes as an ESC!? code (0 = no error).
+
+    Byte #3 errors (head / motor overheat, head error, cutter jam, memory) and
+    an "E" message without a cause (TC300 fw 2.13 with the ribbon missing)
+    map to other_error (0x80).
+    """
+    message, _warning, error3, error4 = ext
+    code = 0
+    for bit, status_bit in EXT_ERROR4_BITS.items():
+        if error4 & bit:
+            code |= status_bit
+    if error3 & 0x3F:
+        code |= 0x80
+    if message == EXT_MESSAGE_ERROR and not code:
+        code |= 0x80
+    return code
+
+
+def _read_line(s: socket.socket, terminators: bytes = b"\r\n", limit: int = 256) -> bytes:
+    """Read until a terminator byte, EOF, timeout or `limit` bytes; return what arrived."""
+    buf = b""
+    try:
+        while len(buf) < limit:
+            chunk = s.recv(1)
+            if not chunk or chunk in terminators:
+                break
+            buf += chunk
+    except socket.timeout:
+        pass
+    return buf
+
+
+def _query(address: str, port: int, cmd: bytes, timeout: float, reader) -> bytes:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((address, port))
+        s.sendall(cmd)
+        return reader(s)
+    finally:
+        s.close()
+
+
+def query_extended_status(address: str, port: int, timeout: float = 2.0) -> bytes:
+    """ESC!S: returns the 4 status bytes (message, warning, error, error).
+
+    Reply is <STX>[4 bytes]<ETX><CR><LF>. Raises OSError when the firmware doesn't
+    answer (ESC!S needs V6.29 EZ+).
+    """
+    def reader(s):
+        data = b""
+        try:
+            while len(data) < 8:
+                chunk = s.recv(8 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass
+        return data
+
+    data = _query(address, port, b"\x1b!S", timeout, reader)
+    start = data.find(b"\x02")
+    if start < 0 or len(data) < start + 6 or data[start + 5] != 0x03:
+        raise ExtendedStatusUnsupported(f"invalid ESC!S reply {data!r}")
+    return data[start + 1:start + 5]
+
+
+def restart(address: str, port: int, timeout: float = 2.0) -> None:
+    """ESC!C: restart the printer without running AUTO.BAS (V5.23 EZ+).
+
+    Never ESC!R -- it deletes files downloaded to printer memory.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((address, port))
+        s.sendall(b"\x1b!C")
+    finally:
+        s.close()
+
+
+def query_setting(address: str, port: int, app: str, sec: str, key: str, timeout: float = 2.0) -> str | None:
+    """OUT GETSETTING$(app, sec, key): GETSETTING$ only returns data when wrapped in OUT.
+
+    Returns None when the printer sends nothing back (unsupported key / old firmware).
+    """
+    cmd = f'OUT "";GETSETTING$("{app}","{sec}","{key}")\r\n'.encode()
+    value = _query(address, port, cmd, timeout, _read_line).decode(errors="replace").strip()
+    return value or None
+
+
+def query_mileage(address: str, port: int, timeout: float = 2.0) -> int | None:
+    """~!@: integer part of the printer's lifetime mileage, terminated by 0x0D."""
+    value = _query(address, port, b"~!@", timeout, _read_line).decode(errors="replace").strip()
+    try:
+        return int(float(value))
+    except ValueError:
+        return None
 
 
 def _check_bitmap_size(bitmap: bytes, width: int, height: int) -> None:
@@ -247,7 +566,7 @@ def _check_bitmap_size(bitmap: bytes, width: int, height: int) -> None:
     # parsing leftover pixels as commands (too long).
     expected = bitmap_byte_count(width, height)
     if len(bitmap) != expected:
-        raise ValueError(
+        raise BitmapSizeError(
             f"Image does not match label size {width}x{height} px "
             f"(bitmap {len(bitmap)} B, expected {expected} B)"
         )
@@ -256,12 +575,15 @@ def _check_bitmap_size(bitmap: bytes, width: int, height: int) -> None:
 def print_batch(address: str, port: int, msg_rx: dict, tsc_bitmap: bytes, count: int, on_printed=None) -> None:
     cmd_prefix = select_print_command(msg_rx)
     if not cmd_prefix:
-        raise ValueError(f"No TSC command for dimensions {msg_rx.get('width')}x{msg_rx.get('height')}")
+        raise UnsupportedSizeError(msg_rx.get('width'), msg_rx.get('height'), "TSC")
     _check_bitmap_size(tsc_bitmap, int(msg_rx['width']), int(msg_rx['height']))
     # One PRINT 1,1 job per label (own status verification) instead of a single
     # PRINT 1,count job, so a jam partway through leaves earlier labels confirmed
     # instead of failing the whole batch -- same reasoning as brother.print_labels.
     cmd = cmd_prefix.encode() + tsc_bitmap + b"\r\nPRINT 1,1\r\n"
+    # ESC!S is not read here: the worker reads it once per round, after all
+    # its batches (verify_after_print). The TC300 hung when it got ESC!S every
+    # 10 s; one ESC!S per batch still meant one per distinct label.
     for i in range(count):
         send_and_verify(address, port, cmd, label_count=1)
         if on_printed:
@@ -275,7 +597,7 @@ def print_multi_column(address: str, port: int, images: list, bitmaps: list, mc_
     # would desync the printer's parser (see _check_bitmap_size).
     for img, bmp in zip(images, bitmaps):
         if img.size != (label_w, label_h):
-            raise ValueError(f"Multi-column images differ in size: {img.size} vs {(label_w, label_h)}")
+            raise BitmapSizeError(f"Multi-column images differ in size: {img.size} vs {(label_w, label_h)}")
         _check_bitmap_size(bmp, label_w, label_h)
     pitch = label_w + mc_cfg['gap_px']
 

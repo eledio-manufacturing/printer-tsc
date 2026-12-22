@@ -1,5 +1,7 @@
 import logging
+import socket
 import time
+from urllib.parse import urlparse
 
 from PIL import Image
 import usb.core
@@ -8,7 +10,54 @@ from brother_ql.backends.helpers import send, status as query_status
 from brother_ql.exceptions import BrotherQLError
 from brother_ql.raster import BrotherQLRaster
 
+from printer_service.printers import UnsupportedSizeError
+
 logger = logging.getLogger(__name__)
+# brother_ql logs every status request at INFO ("Sending instructions to the
+# printer. Total: 403 bytes."): with the 60 s status heartbeat that is ~1440
+# lines a day on the Pi's SD card. Its warnings and errors still come through.
+logging.getLogger("brother_ql").setLevel(logging.WARNING)
+
+
+# brother_ql error strings (brother_ql/reader.py RESP_ERROR_INFORMATION_1_DEF / _2_DEF)
+# -> normalized flag keys shared with the TSC flags (spec §5 "Brother mapping").
+# None = printer turned off, reported as reachable: false / note "unreachable".
+# Anything not listed maps to "other_error".
+ERROR_FLAGS: dict[str, str | None] = {
+    "No media when printing": "out_of_paper",
+    "End of media (die-cut size only)": "out_of_paper",
+    "Media cannot be fed (also when the media end is detected)": "out_of_paper",
+    "Replace media error": "replace_media",
+    "Tape cutter jam": "cutter_jam",
+    "Cover opened while printing (Except QL-500)": "head_opened",
+    "Printer turned off": None,
+    "Transmission / Communication error": "communication_error",
+    "Expansion buffer full error": "communication_error",
+    "Communication buffer full error (not used)": "communication_error",
+    "Main unit in use (QL-560/650TD/1050)": "busy",
+}
+
+# Errors the printer reported for the last failed print, until a status query
+# answers again. A QL-810W that failed a print ("No media when printing") blinks
+# red and answers no status query, not even after a USB reset, until the operator
+# fixes it; without this the snapshot would say "unreachable" instead of the cause.
+_print_error_flags: list[str] = []
+
+# Worst first (danger, then warning, then info).
+FLAG_ORDER = ["out_of_paper", "replace_media", "cutter_jam", "communication_error", "other_error", "head_opened", "busy"]
+
+
+def error_flags(errors: list[str]) -> tuple[list[str], bool]:
+    """Map brother_ql error strings to (flag keys worst first, printer_turned_off)."""
+    keys = set()
+    turned_off = False
+    for err in errors:
+        key = ERROR_FLAGS.get(err, "other_error")
+        if key is None:
+            turned_off = True
+        else:
+            keys.add(key)
+    return [k for k in FLAG_ORDER if k in keys], turned_off
 
 
 class BrotherStatusError(RuntimeError):
@@ -49,7 +98,7 @@ DPI_600_UPSCALE = {
 def select_brother_label_size(width: int, height: int) -> tuple[str, bool]:
     result = BROTHER_LABEL_SIZES.get((width, height)) or BROTHER_LABEL_SIZES.get((height, width))
     if result is None:
-        raise ValueError(f"No Brother label matches pixel size {width}x{height}")
+        raise UnsupportedSizeError(width, height, "Brother")
     return result
 
 
@@ -86,7 +135,77 @@ def check_status(model: str, identifier: str) -> None:
         return
     if result['errors']:
         raise BrotherStatusError(result['errors'])
+    if result.get('media_type') == 'No media':
+        # QL-810W without a roll reports no error, and a job sent anyway leaves it
+        # blinking red and deaf to status queries -- once only a power cycle helped.
+        raise BrotherStatusError(["No media when printing"])
     logger.debug("Pre-print status OK: phase=%s media=%s", result.get('phase_type'), result.get('media_type'))
+
+
+def reset_usb(identifier: str) -> bool:
+    """USB-reset the configured Brother printer and let it re-enumerate. False if not found."""
+    dev = usb.core.find(**_usb_ids(identifier))
+    if dev is None:
+        return False
+    dev.reset()
+    time.sleep(1)  # device re-enumerates after reset; let it settle before reopening
+    return True
+
+
+# TCP connect timeout of the network (tcp://) reachability check.
+TCP_CHECK_TIMEOUT = 2.0
+
+
+def tcp_reachable(identifier: str, timeout: float = TCP_CHECK_TIMEOUT) -> bool:
+    """'tcp://host[:port]' accepts a TCP connection (port 9100 by default, like brother_ql)."""
+    url = urlparse(identifier)
+    try:
+        with socket.create_connection((url.hostname, url.port or 9100), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def query_flags(model: str, identifier: str) -> tuple[bool, list[str]] | None:
+    """Background status query for the status snapshot: (reachable, flag keys).
+
+    Network (tcp://): brother_ql has no status query there (SNMP-only), so
+    reachable is a TCP connect to the print port (nothing is sent) and the flags
+    stay empty -- without it a network printer was reported unreachable forever.
+    Returns None when the identifier can't report status (other backends). The
+    USB status query is flaky (see check_status), so a failed query resets the
+    device -- same as print_labels does before every job -- and retries once
+    before reporting the printer unreachable. Caller must hold device_lock.
+    """
+    if identifier.startswith('tcp://'):
+        return tcp_reachable(identifier), []
+    if not identifier.startswith('usb://'):
+        return None
+    try:
+        if usb.core.find(**_usb_ids(identifier)) is None:
+            return False, []
+        for attempt in range(2):
+            try:
+                result, _raw = query_status(printer_model=model, printer_identifier=identifier)
+                break
+            except BrotherQLError as e:
+                if attempt:
+                    logger.debug("Brother status query failed after reset: %s", e)
+                    if _print_error_flags:  # on USB, silent since a failed print: still in that error
+                        return True, list(_print_error_flags)
+                    return False, []
+                if not reset_usb(identifier):
+                    return False, []
+    except Exception as e:  # USBError, no libusb backend, device vanished mid-query
+        logger.debug("Brother status query failed: %s", e)
+        return False, []
+    _print_error_flags.clear()
+    flags, turned_off = error_flags(result['errors'])
+    if not result['errors'] and result.get('media_type') == 'No media':
+        # QL-810W with the roll taken out and the cover closed reports no error
+        # until a print fails; only the media fields show it.
+        flags = ["out_of_paper"]
+    return not turned_off, flags
 
 
 def print_labels(label_img: Image.Image, count: int, model: str, identifier: str, on_printed=None) -> None:
@@ -98,10 +217,7 @@ def print_labels(label_img: Image.Image, count: int, model: str, identifier: str
     if identifier.startswith('usb://'):
         # Match the configured vendor:product, not just "any Brother device" -- the
         # vendor-only lookup could reset a different Brother device on the same host.
-        dev = usb.core.find(**_usb_ids(identifier))
-        if dev:
-            dev.reset()
-            time.sleep(1)  # device re-enumerates after reset; let it settle before reopening
+        reset_usb(identifier)
     check_status(model, identifier)
     # A single multi-image raster stream jams reliably on the trailing cut (reproduced
     # 2/2, with and without a blank trailing label appended -- not a software cut-command
@@ -119,6 +235,10 @@ def print_labels(label_img: Image.Image, count: int, model: str, identifier: str
                 # failure reported every network label as failed although it printed.
                 logger.info("Label %d/%d sent over network; print completion not verifiable", i + 1, count)
             else:
+                errors = (result.get('printer_state') or {}).get('errors')
+                if errors:
+                    _print_error_flags[:] = error_flags(errors)[0] or ["other_error"]
+                    raise BrotherStatusError(errors)
                 raise RuntimeError(
                     f"Label {i + 1}/{count} did not confirm printing (printer_state={result['printer_state']})"
                 )

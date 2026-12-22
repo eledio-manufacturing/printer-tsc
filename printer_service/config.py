@@ -41,7 +41,7 @@ class TscPrinterConfig(BaseModel):
     type: Literal['tsc']
     address: str
     port: int
-    health_poll_interval: float | None = 60.0  # None/0 disables the background health poll
+    health_poll_interval: float | None = 60.0  # status probe/heartbeat period; None/0 disables the periodic probe
 
 
 class BrotherQlPrinterConfig(BaseModel):
