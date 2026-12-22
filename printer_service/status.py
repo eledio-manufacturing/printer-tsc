@@ -86,8 +86,10 @@ _tsc_identity_read: set[str] = set()  # identity values read in this process
 _counters_read_at: float | None = None  # monotonic time of the last lifetime counter read
 _tsc_down = False  # the last probe found the printer unreachable (next answer -> detailed probe)
 _last_esc_q_error: int | None = None  # ESC!? error bits of the last reachable probe
-# The last due ESC!S got no answer: ask again at the next probe (bounded by the
-# tsc miss counter) instead of keeping a stale reading for 60 / 300 s.
+# The last due ESC!S got no answer: ask again at the next probe instead of
+# keeping a stale reading for 60 / 300 s. Once only: a failed retry falls back
+# to the normal schedule (the miss counter alone doesn't bound it -- a printer
+# answering ESC!? in 0.5-2 s never counts a miss).
 _esc_s_retry = False
 _esc_s_gave_up = False  # the probe has seen tsc give ESC!S up (flags baseline reset once)
 
@@ -405,8 +407,10 @@ def _probe_tsc(printer, detail: bool = False, fresh: bool = False, light: bool =
         # A due ESC!S that gets no answer keeps the last reading's errors: one
         # garbled reply must not clear an ESC!S-only error (and fake a roll change).
         if _esc_s_due(esc_q_error, detail, fresh):
-            _esc_s_retry = tsc.read_extended(address, port, timeout=QUERY_TIMEOUT) is None
-            if _esc_s_retry:
+            retrying = _esc_s_retry
+            failed = tsc.read_extended(address, port, timeout=QUERY_TIMEOUT) is None
+            _esc_s_retry = failed and not retrying
+            if failed:
                 fields[_EXT_UNKNOWN] = True
         last, _tried_at = tsc.last_extended()
         if last is None:

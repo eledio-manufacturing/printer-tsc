@@ -492,3 +492,26 @@ def test_label_not_confirmed_when_no_poll_answers(fake_tsc, monkeypatch):
     monkeypatch.setattr(tsc, "query_status", lambda *a, **k: (_ for _ in ()).throw(OSError("timed out")))
     with pytest.raises(OSError):
         tsc.send_and_verify("127.0.0.1", fake_tsc.port, b"PRINT 1,1\r\n", label_count=1)
+
+
+def test_failed_esc_s_retried_once_not_every_heartbeat(client, fake_tsc, real_cadence, monkeypatch):
+    """A printer answering ESC!? in 0.5-2 s never counts a miss: the retry itself must be bounded."""
+    from printer_service.printers import tsc
+    real_q = tsc.query_status
+
+    def slow_esc_q(address, port, timeout=2.0):
+        if timeout < 2.0:  # the 0.5 s miss cross-check times out
+            raise TimeoutError("timed out")
+        return real_q(address, port, timeout)
+
+    attempts = []
+
+    def silent_esc_s(*a, **k):
+        attempts.append(1)
+        raise tsc.ExtendedStatusUnsupported("invalid ESC!S reply b''")
+
+    monkeypatch.setattr(tsc, "query_status", slow_esc_q)
+    monkeypatch.setattr(tsc, "query_extended_status", silent_esc_s)
+    for _ in range(20):
+        status.refresh(detail=False)
+    assert len(attempts) <= 2
