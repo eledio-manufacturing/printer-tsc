@@ -1,5 +1,7 @@
 import logging
+import socket
 import time
+from urllib.parse import urlparse
 
 from PIL import Image
 import usb.core
@@ -150,14 +152,33 @@ def reset_usb(identifier: str) -> bool:
     return True
 
 
+# TCP connect timeout of the network (tcp://) reachability check.
+TCP_CHECK_TIMEOUT = 2.0
+
+
+def tcp_reachable(identifier: str, timeout: float = TCP_CHECK_TIMEOUT) -> bool:
+    """'tcp://host[:port]' accepts a TCP connection (port 9100 by default, like brother_ql)."""
+    url = urlparse(identifier)
+    try:
+        with socket.create_connection((url.hostname, url.port or 9100), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def query_flags(model: str, identifier: str) -> tuple[bool, list[str]] | None:
     """Background status query for the status snapshot: (reachable, flag keys).
 
-    Returns None when the identifier can't report status (network backend). The
+    Network (tcp://): brother_ql has no status query there (SNMP-only), so
+    reachable is a TCP connect to the print port (nothing is sent) and the flags
+    stay empty -- without it a network printer was reported unreachable forever.
+    Returns None when the identifier can't report status (other backends). The
     USB status query is flaky (see check_status), so a failed query resets the
     device -- same as print_labels does before every job -- and retries once
     before reporting the printer unreachable. Caller must hold device_lock.
     """
+    if identifier.startswith('tcp://'):
+        return tcp_reachable(identifier), []
     if not identifier.startswith('usb://'):
         return None
     try:

@@ -98,7 +98,7 @@ def test_unreachable(client, fake_tsc):
 
 def test_busy_printer_heartbeat_does_not_probe(client, monkeypatch):
     probes = []
-    monkeypatch.setattr(status, "_probe", lambda detail=False: probes.append(1) or {})
+    monkeypatch.setattr(status, "_probe", lambda detail=False, fresh=False: probes.append(1) or {})
     with device_lock:
         status.refresh()
     assert probes == [] and len(client.on(STATUS_TOPIC)) == 1
@@ -113,10 +113,11 @@ class _Stop(Exception):
 def _run_poll(monkeypatch, interval, calls_needed):
     calls = []
 
-    def fake_refresh(wait=0, detail=True):
+    def fake_refresh(wait=0, detail=True, fresh=False):
         calls.append(detail)
         if len(calls) >= calls_needed:
             raise _Stop
+        return True
 
     monkeypatch.setattr(status, "refresh", fake_refresh)
     errors = []
@@ -189,8 +190,8 @@ def test_unanswered_query_of_a_hanging_printer_is_not_marked_unsupported(client,
     from printer_service.printers import tsc
     monkeypatch.setattr(tsc, "query_mileage", lambda *a, **k: None)
     monkeypatch.setattr(tsc, "query_status", lambda *a, **k: (_ for _ in ()).throw(OSError("timed out")))
-    status._mark_unsupported("127.0.0.1", fake_tsc.port, "mileage", "~!@")
-    assert "mileage" not in status._tsc_unsupported
+    tsc.mark_miss("127.0.0.1", fake_tsc.port, "mileage", "~!@")
+    assert not tsc.unsupported("mileage")
 
 
 def test_heartbeat_interval_per_printer(tsc_config):
@@ -309,3 +310,114 @@ def test_brother_ql_info_logs_silenced():
     from printer_service.printers import brother  # noqa: F401  (sets the level on import)
     assert not logging.getLogger("brother_ql.backends.helpers").isEnabledFor(logging.INFO)
     assert logging.getLogger("brother_ql.backends.helpers").isEnabledFor(logging.WARNING)
+
+
+def esc_s_sent(fake):
+    time.sleep(0.1)  # the fake server records a connection when it closes
+    return sum(r.count(b"\x1b!S") for r in fake.raw)
+
+
+@pytest.fixture
+def real_cadence(monkeypatch):
+    monkeypatch.setattr(status, "ESC_S_DETAIL_INTERVAL", 60.0)
+    monkeypatch.setattr(status, "ESC_S_ERROR_INTERVAL", 300.0)
+
+
+def test_light_heartbeats_in_error_do_not_repeat_esc_s(client, fake_tsc, real_cadence, monkeypatch):
+    """tsc_03 hung with ESC!S every 10 s: an error must not turn every heartbeat into ESC!? + ESC!S."""
+    from printer_service.printers import tsc
+    status.refresh()  # startup
+    fake_tsc.code = 0x04
+    status.refresh(detail=False)  # error appears: one ESC!S for the cause
+    n = esc_s_sent(fake_tsc)
+    for _ in range(5):
+        status.refresh(detail=False)
+    assert esc_s_sent(fake_tsc) == n
+    assert last_status(client)["flags"] == ["out_of_paper"]
+    monkeypatch.setattr(tsc, "_ext_tried_at", time.monotonic() - status.ESC_S_ERROR_INTERVAL)
+    status.refresh(detail=False)  # still in error after ESC_S_ERROR_INTERVAL: asked again
+    assert esc_s_sent(fake_tsc) == n + 1
+    fake_tsc.code = 0x00
+    status.refresh(detail=False)  # error clears: confirmed by one ESC!S
+    assert esc_s_sent(fake_tsc) == n + 2 and last_status(client)["flags"] == []
+
+
+def test_esc_s_only_error_kept_by_light_heartbeats_without_asking(client, fake_tsc, real_cadence):
+    fake_tsc.ext = b"E@@@"  # TC300 without ribbon: ESC!? 0x00
+    status.refresh()
+    n = esc_s_sent(fake_tsc)
+    for _ in range(3):
+        status.refresh(detail=False)
+    assert last_status(client)["flags"] == ["other_error"] and esc_s_sent(fake_tsc) == n
+
+
+def test_detailed_probes_debounced_refresh_status_always_asks(client, fake_tsc, real_cadence):
+    status.refresh()
+    n = esc_s_sent(fake_tsc)
+    status.refresh(detail=True)  # after a print batch / on reconnect, right after the last ESC!S
+    assert esc_s_sent(fake_tsc) == n
+    status.refresh(fresh=True)  # refresh_status
+    assert esc_s_sent(fake_tsc) == n + 1
+
+
+def test_garbled_esc_s_keeps_its_errors_and_fakes_no_roll_change(client, fake_tsc):
+    from printer_service import consumables
+    fake_tsc.ext = b"@@@D"  # byte #4 D: ribbon empty
+    status.refresh()
+    assert last_status(client)["flags"] == ["out_of_ribbon"]
+    fake_tsc.ext = b""  # garbled / missing reply
+    status.refresh()
+    assert last_status(client)["flags"] == ["out_of_ribbon"]
+    assert consumables.snapshot_fields()["lastMediaChange"] is None
+    fake_tsc.ext = b"@@@@"
+    status.refresh()
+    assert last_status(client)["flags"] == []
+    assert consumables.snapshot_fields()["lastMediaChange"]["cause"] == "ribbon_restored"
+
+
+def test_one_missed_esc_s_reply_does_not_disable_the_post_print_check(fake_tsc):
+    from printer_service.printers import tsc
+    fake_tsc.ext = b""
+    assert tsc._extended_errors("127.0.0.1", fake_tsc.port) == 0
+    assert not tsc.unsupported("esc_s")
+    fake_tsc.ext = b"E@@@"
+    assert tsc._extended_errors("127.0.0.1", fake_tsc.port) == 0x80  # ribbon missing still caught
+    fake_tsc.ext = b""
+    for _ in range(tsc.UNSUPPORTED_AFTER):
+        tsc._extended_errors("127.0.0.1", fake_tsc.port)
+    assert tsc.unsupported("esc_s")  # old firmware: given up after UNSUPPORTED_AFTER misses in a row
+
+
+def test_network_brother_reachable_by_tcp_connect(fake_tsc):
+    from printer_service.printers import brother
+    assert brother.query_flags("QL-820NWB", f"tcp://127.0.0.1:{fake_tsc.port}") == (True, [])
+    time.sleep(0.1)
+    assert fake_tsc.prints == [] and [r for r in fake_tsc.raw if r] == []  # nothing sent
+    fake_tsc.close()
+    assert brother.query_flags("QL-820NWB", f"tcp://127.0.0.1:{fake_tsc.port}") == (False, [])
+
+
+def test_requested_refresh_retried_while_printer_busy(monkeypatch):
+    calls = []
+
+    def fake_refresh(wait=0, detail=True, fresh=False):
+        calls.append((wait, detail))
+        if len(calls) >= 3:
+            raise _Stop
+        return len(calls) != 2  # the requested probe finds the printer busy
+
+    monkeypatch.setattr(status, "refresh", fake_refresh)
+    t = threading.Thread(target=lambda: pytest.raises(_Stop, status.poll_health, None), daemon=True)
+    t.start()
+    time.sleep(0.1)
+    status.request_refresh()
+    t.join(2)
+    assert not t.is_alive()
+    assert calls[1] == (status.REFRESH_WAIT, True)  # waits for the print instead of skipping
+    assert calls[2][1] is True  # re-armed: probed once the printer is free
+
+
+def test_refresh_reports_whether_it_probed(client):
+    with device_lock:
+        assert status.refresh() is False
+    assert status.refresh() is True

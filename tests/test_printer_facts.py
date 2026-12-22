@@ -3,6 +3,7 @@ import json
 import logging
 
 from printer_service import consumables, status
+from printer_service.printers import tsc
 
 from conftest import FakeClient, TOPIC
 
@@ -107,7 +108,7 @@ def test_identity_miss_keeps_last_known_and_retries(client, fake_tsc, tsc_config
     del fake_tsc.settings["MODEL"]  # tsc_03: MODEL unanswered once right after a service switch
     status.refresh()
     assert status.snapshot()["model"] == "TC300" and saved()["model"] == "TC300"  # not wiped to null
-    assert "model" not in status._tsc_unsupported
+    assert not tsc.unsupported("model")
     fake_tsc.settings["MODEL"] = "TC310"
     status.refresh()  # next detailed probe asks again
     assert status.snapshot()["model"] == "TC310"
@@ -115,6 +116,6 @@ def test_identity_miss_keeps_last_known_and_retries(client, fake_tsc, tsc_config
 
 def test_identity_given_up_after_repeated_misses(client, fake_tsc):
     del fake_tsc.settings["SERIAL"]  # TC300 never answers SERIAL
-    for _ in range(status.UNSUPPORTED_AFTER):
+    for _ in range(tsc.UNSUPPORTED_AFTER):
         status.refresh()
-    assert "serial" in status._tsc_unsupported
+    assert tsc.unsupported("serial")

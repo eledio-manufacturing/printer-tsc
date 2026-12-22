@@ -147,16 +147,22 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(status, "_last_flags", None)
     monkeypatch.setattr(status, "_probed", False)
     monkeypatch.setattr(status, "_restarting", False)
-    monkeypatch.setattr(tsc, "_esc_s_unsupported", False)
-    monkeypatch.setattr(status, "_tsc_unsupported", set())
+    monkeypatch.setattr(tsc, "_unsupported", set())
+    monkeypatch.setattr(tsc, "_misses", {})
+    monkeypatch.setattr(tsc, "_ext_last", None)
+    monkeypatch.setattr(tsc, "_ext_tried_at", None)
     monkeypatch.setattr(status, "_tsc_info_done", False)
     monkeypatch.setattr(status, "_tsc_identity_read", set())
-    monkeypatch.setattr(status, "_tsc_misses", {})
+    monkeypatch.setattr(status, "_tsc_down", False)
+    monkeypatch.setattr(status, "_last_esc_q_error", None)
     from printer_service.printers import brother
     monkeypatch.setattr(brother, "_print_error_flags", [])
     monkeypatch.setattr(status, "_counters_read_at", None)
-    monkeypatch.setattr(status, "_ext_error", False)
     monkeypatch.setattr(status, "COUNTER_INTERVAL", 0.0)
+    # ESC!S on every detailed / in-error probe, as before the cadence limits; tests of the
+    # cadence set the real intervals.
+    monkeypatch.setattr(status, "ESC_S_DETAIL_INTERVAL", 0.0)
+    monkeypatch.setattr(status, "ESC_S_ERROR_INTERVAL", 0.0)
     monkeypatch.setattr(status, "_refresh", threading.Event())
     # Short batching windows keep worker tests fast.
     monkeypatch.setattr(worker, "BATCH_WINDOW", 0.2)
