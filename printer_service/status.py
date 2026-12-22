@@ -51,6 +51,8 @@ REFRESH_WAIT = 15.0
 # probe reuses the last reading (tsc.last_extended), the print path's included.
 ESC_S_DETAIL_INTERVAL = 60.0  # s
 ESC_S_ERROR_INTERVAL = 300.0  # s
+# refresh_status reuses an ESC!S reading younger than this (repeated clicks).
+ESC_S_FRESH_INTERVAL = 10.0  # s
 
 # Probe result key (popped before merging): ESC!S was due but gave no answer, so
 # the flags may miss ESC!S-only errors; roll-change detection skips this reading.
@@ -84,6 +86,10 @@ _tsc_identity_read: set[str] = set()  # identity values read in this process
 _counters_read_at: float | None = None  # monotonic time of the last lifetime counter read
 _tsc_down = False  # the last probe found the printer unreachable (next answer -> detailed probe)
 _last_esc_q_error: int | None = None  # ESC!? error bits of the last reachable probe
+# The last due ESC!S got no answer: ask again at the next probe (bounded by the
+# tsc miss counter) instead of keeping a stale reading for 60 / 300 s.
+_esc_s_retry = False
+_esc_s_gave_up = False  # the probe has seen tsc give ESC!S up (flags baseline reset once)
 
 
 def now_iso() -> str:
@@ -254,16 +260,20 @@ def set_restarting(on: bool) -> None:
         update({"flags": []})
 
 
-def probe_now() -> bool:
-    """Probe, merge and publish; the caller holds device_lock. Returns whether the printer answered."""
-    _probe_and_merge()
+def probe_now(light: bool = False) -> bool:
+    """Probe, merge and publish; the caller holds device_lock. Returns whether the printer answered.
+
+    `light` (restart wait loop): ESC!? only, no ESC!S / identity, no roll-change
+    detection; the next detailed probe fills them in.
+    """
+    _probe_and_merge(light=light)
     publish()
     return bool(snapshot().get("reachable"))
 
 
-def _probe_and_merge(detail: bool = False, fresh: bool = False) -> None:
+def _probe_and_merge(detail: bool = False, fresh: bool = False, light: bool = False) -> None:
     try:
-        fields = _probe(detail, fresh=fresh)
+        fields = _probe(detail, fresh=fresh, light=light)
     except Exception as e:
         logger.error("Status probe failed: %s", e)
         fields = {}
@@ -295,11 +305,11 @@ def refresh(wait: float = 0, detail: bool = True, fresh: bool = False) -> bool:
     return acquired
 
 
-def _probe(detail: bool = False, fresh: bool = False) -> dict:
+def _probe(detail: bool = False, fresh: bool = False, light: bool = False) -> dict:
     printer = runtime.config.printer
     if isinstance(printer, BrotherQlPrinterConfig):
         return _probe_brother(printer)
-    return _probe_tsc(printer, detail, fresh)
+    return _probe_tsc(printer, detail, fresh, light)
 
 
 def _probe_brother(printer) -> dict:
@@ -337,16 +347,18 @@ def _to_int(value: str | None) -> int | None:
 def _esc_s_due(esc_q_error: int, detail: bool, fresh: bool) -> bool:
     """Whether this probe reads ESC!S (see ESC_S_DETAIL_INTERVAL / ESC_S_ERROR_INTERVAL)."""
     last, tried_at = tsc.last_extended()
-    if fresh or tried_at is None or esc_q_error != _last_esc_q_error:
+    if _esc_s_retry or tried_at is None or esc_q_error != _last_esc_q_error:
         return True
     age = time.monotonic() - tried_at
+    if fresh and age >= ESC_S_FRESH_INTERVAL:
+        return True
     if detail and age >= ESC_S_DETAIL_INTERVAL:
         return True
     in_error = esc_q_error or (last is not None and tsc.extended_error_code(last))
     return bool(in_error) and age >= ESC_S_ERROR_INTERVAL
 
 
-def _probe_tsc(printer, detail: bool = False, fresh: bool = False) -> dict:
+def _probe_tsc(printer, detail: bool = False, fresh: bool = False, light: bool = False) -> dict:
     """ESC!? every probe; ESC!S, identity and lifetime counters only when needed.
 
     ESC!S: see ESC_S_DETAIL_INTERVAL; its errors (TC300: an error ESC!? doesn't
@@ -354,7 +366,7 @@ def _probe_tsc(printer, detail: bool = False, fresh: bool = False) -> dict:
     Identity: in detailed probes until read.
     Counters: in a detailed probe, at most every COUNTER_INTERVAL.
     """
-    global _tsc_info_done, _counters_read_at, _tsc_down, _last_esc_q_error
+    global _tsc_info_done, _counters_read_at, _tsc_down, _last_esc_q_error, _esc_s_retry, _esc_s_gave_up, _last_flags
     address, port = printer.address, printer.port
     try:
         code = tsc.query_status(address, port)
@@ -365,7 +377,9 @@ def _probe_tsc(printer, detail: bool = False, fresh: bool = False) -> dict:
 
     fields: dict = {"reachable": True, "lastSeen": now_iso(), "statusCode": code}
 
-    if not _tsc_info_done or _tsc_down:  # first answer since startup / since unreachable
+    if light:
+        detail = False  # _tsc_down stays set: the next normal probe is detailed
+    elif not _tsc_info_done or _tsc_down:  # first answer since startup / since unreachable
         _tsc_info_done = True
         _tsc_down = False
         detail = True
@@ -380,17 +394,33 @@ def _probe_tsc(printer, detail: bool = False, fresh: bool = False) -> dict:
                     _tsc_identity_read.add(name)
 
     esc_q_error = code & tsc.STATUS_ERROR_MASK
+    if light:
+        fields[_EXT_UNKNOWN] = True
+        last, _tried_at = tsc.last_extended()
+        if last is not None and not tsc.unsupported("esc_s"):
+            code |= tsc.extended_error_code(last)
+        fields["flags"] = tsc.status_flags(code)
+        return fields
     if not tsc.unsupported("esc_s"):
         # A due ESC!S that gets no answer keeps the last reading's errors: one
         # garbled reply must not clear an ESC!S-only error (and fake a roll change).
-        if _esc_s_due(esc_q_error, detail, fresh) and tsc.read_extended(address, port, timeout=QUERY_TIMEOUT) is None:
-            fields[_EXT_UNKNOWN] = True
+        if _esc_s_due(esc_q_error, detail, fresh):
+            _esc_s_retry = tsc.read_extended(address, port, timeout=QUERY_TIMEOUT) is None
+            if _esc_s_retry:
+                fields[_EXT_UNKNOWN] = True
         last, _tried_at = tsc.last_extended()
         if last is None:
             fields[_EXT_UNKNOWN] = True
         else:
             fields["warnings"] = tsc.warning_flags(last[1])
             code |= tsc.extended_error_code(last)
+    if tsc.unsupported("esc_s") and not _esc_s_gave_up:
+        # ESC!S just given up: its errors drop out of the flags. Start a new
+        # roll-change baseline instead of reading that as e.g. ribbon_restored.
+        _esc_s_gave_up = True
+        _esc_s_retry = False
+        with _lock:
+            _last_flags = None
     _last_esc_q_error = esc_q_error
     fields["flags"] = tsc.status_flags(code)
 

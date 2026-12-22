@@ -98,7 +98,7 @@ def test_unreachable(client, fake_tsc):
 
 def test_busy_printer_heartbeat_does_not_probe(client, monkeypatch):
     probes = []
-    monkeypatch.setattr(status, "_probe", lambda detail=False, fresh=False: probes.append(1) or {})
+    monkeypatch.setattr(status, "_probe", lambda detail=False, **kw: probes.append(1) or {})
     with device_lock:
         status.refresh()
     assert probes == [] and len(client.on(STATUS_TOPIC)) == 1
@@ -321,6 +321,7 @@ def esc_s_sent(fake):
 def real_cadence(monkeypatch):
     monkeypatch.setattr(status, "ESC_S_DETAIL_INTERVAL", 60.0)
     monkeypatch.setattr(status, "ESC_S_ERROR_INTERVAL", 300.0)
+    monkeypatch.setattr(status, "ESC_S_FRESH_INTERVAL", 10.0)
 
 
 def test_light_heartbeats_in_error_do_not_repeat_esc_s(client, fake_tsc, real_cadence, monkeypatch):
@@ -351,12 +352,17 @@ def test_esc_s_only_error_kept_by_light_heartbeats_without_asking(client, fake_t
     assert last_status(client)["flags"] == ["other_error"] and esc_s_sent(fake_tsc) == n
 
 
-def test_detailed_probes_debounced_refresh_status_always_asks(client, fake_tsc, real_cadence):
+def test_detailed_probes_debounced_refresh_status_asks_unless_just_read(client, fake_tsc, real_cadence, monkeypatch):
+    from printer_service.printers import tsc
     status.refresh()
     n = esc_s_sent(fake_tsc)
     status.refresh(detail=True)  # after a print batch / on reconnect, right after the last ESC!S
     assert esc_s_sent(fake_tsc) == n
-    status.refresh(fresh=True)  # refresh_status
+    status.refresh(fresh=True)  # refresh_status within ESC_S_FRESH_INTERVAL: reuses the reading
+    assert esc_s_sent(fake_tsc) == n
+    monkeypatch.setattr(tsc, "_ext_tried_at", time.monotonic() - status.ESC_S_FRESH_INTERVAL)
+    status.refresh(fresh=True)
+    status.refresh(fresh=True)  # repeated clicks: one ESC!S
     assert esc_s_sent(fake_tsc) == n + 1
 
 
@@ -378,13 +384,14 @@ def test_garbled_esc_s_keeps_its_errors_and_fakes_no_roll_change(client, fake_ts
 def test_one_missed_esc_s_reply_does_not_disable_the_post_print_check(fake_tsc):
     from printer_service.printers import tsc
     fake_tsc.ext = b""
-    assert tsc._extended_errors("127.0.0.1", fake_tsc.port) == 0
+    tsc.read_extended("127.0.0.1", fake_tsc.port)
     assert not tsc.unsupported("esc_s")
     fake_tsc.ext = b"E@@@"
-    assert tsc._extended_errors("127.0.0.1", fake_tsc.port) == 0x80  # ribbon missing still caught
+    with pytest.raises(tsc.PrinterStatusError):  # ribbon missing still caught
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)
     fake_tsc.ext = b""
     for _ in range(tsc.UNSUPPORTED_AFTER):
-        tsc._extended_errors("127.0.0.1", fake_tsc.port)
+        tsc.read_extended("127.0.0.1", fake_tsc.port)
     assert tsc.unsupported("esc_s")  # old firmware: given up after UNSUPPORTED_AFTER misses in a row
 
 
@@ -421,3 +428,67 @@ def test_refresh_reports_whether_it_probed(client):
     with device_lock:
         assert status.refresh() is False
     assert status.refresh() is True
+
+
+def test_failed_due_esc_s_retried_at_the_next_probe(client, fake_tsc, real_cadence):
+    status.refresh()
+    fake_tsc.ext = b"@@@D"
+    fake_tsc.code = 0x01  # head opened: ESC!? error appears -> ESC!S due
+    fake_tsc.ext = b""  # ... but garbled
+    status.refresh(detail=False)
+    n = esc_s_sent(fake_tsc)
+    fake_tsc.ext = b"@@@D"
+    status.refresh(detail=False)  # not 60 / 300 s later: next probe
+    assert esc_s_sent(fake_tsc) == n + 1
+    assert last_status(client)["flags"] == ["out_of_ribbon", "head_opened"]
+
+
+def test_giving_up_esc_s_fakes_no_roll_change(client, fake_tsc):
+    from printer_service import consumables
+    from printer_service.printers import tsc
+    fake_tsc.ext = b"@@@D"
+    status.refresh()
+    assert last_status(client)["flags"] == ["out_of_ribbon"]
+    fake_tsc.ext = b""
+    for _ in range(tsc.UNSUPPORTED_AFTER + 1):
+        status.refresh()
+    assert tsc.unsupported("esc_s") and last_status(client)["flags"] == []
+    assert consumables.snapshot_fields()["lastMediaChange"] is None  # not ribbon_restored
+    fake_tsc.code = 0x01
+    status.refresh()
+    fake_tsc.code = 0x00
+    status.refresh()
+    assert consumables.snapshot_fields()["lastMediaChange"]["cause"] == "head_closed"  # detection goes on
+
+
+def test_light_probe_sends_only_esc_q_even_after_unreachable(client, fake_tsc, monkeypatch):
+    status.refresh()
+    monkeypatch.setattr(status, "_tsc_down", True)  # e.g. down during a restart
+    fake_tsc.raw.clear()
+    assert status.probe_now(light=True) is True
+    time.sleep(0.1)
+    assert [r for r in fake_tsc.raw if r] == [b"\x1b!?"]
+    assert status._tsc_down  # the next normal probe is detailed
+
+
+def test_post_print_esc_s_unanswered(fake_tsc):
+    from printer_service.printers import tsc
+    fake_tsc.ext = b"E@@@"
+    tsc.read_extended("127.0.0.1", fake_tsc.port)  # known: ribbon missing
+    fake_tsc.ext = b""  # garbled twice
+    with pytest.raises(tsc.PrinterStatusError):
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+    tsc._ext_last = b"@@@@"
+    tsc.verify_after_print("127.0.0.1", fake_tsc.port)  # garbled, nothing known: passes (old firmware)
+    tsc._misses.clear()
+    tsc._unsupported.clear()
+    fake_tsc.close()
+    with pytest.raises(OSError):  # no answer at all is not "no error"
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+
+
+def test_label_not_confirmed_when_no_poll_answers(fake_tsc, monkeypatch):
+    from printer_service.printers import tsc
+    monkeypatch.setattr(tsc, "query_status", lambda *a, **k: (_ for _ in ()).throw(OSError("timed out")))
+    with pytest.raises(OSError):
+        tsc.send_and_verify("127.0.0.1", fake_tsc.port, b"PRINT 1,1\r\n", label_count=1)
