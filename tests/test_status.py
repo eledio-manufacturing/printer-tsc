@@ -47,14 +47,20 @@ def test_client_id_fixed_per_topic():
     assert len(a) <= 23 and all(c.isalnum() or c == "-" for c in a)
 
 
-def _service_msg(payload):
-    return SimpleNamespace(topic=SERVICE_TOPIC, payload=payload)
+def _service_msg(payload, retain=False):
+    return SimpleNamespace(topic=SERVICE_TOPIC, payload=payload, retain=retain)
 
 
 def test_late_last_will_on_service_is_overwritten(client):
     status.on_service_message(None, None, _service_msg(b'{"topicName": "t", "serviceOnline": false}'))
     topic, payload, qos, retain = client.published[-1]
     assert (topic, qos, retain) == (SERVICE_TOPIC, 1, True) and payload["serviceOnline"] is True
+
+
+def test_retained_offline_on_subscribe_is_overwritten_quietly(client, caplog):
+    status.on_service_message(None, None, _service_msg(b'{"serviceOnline": false, "ts": "x"}', retain=True))
+    assert client.published[-1][1]["serviceOnline"] is True
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 def test_service_true_or_garbage_is_left_alone(client):

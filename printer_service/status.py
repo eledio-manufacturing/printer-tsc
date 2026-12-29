@@ -211,9 +211,13 @@ def on_service_message(client, userdata, msg) -> None:
         return
     with _lock:
         stopping = _service_stopping
-    if not stopping:
+    if stopping:
+        return
+    if msg.retain:  # delivered on subscribe: the false from before this connection (our true may not be stored yet)
+        logger.info("%s retained serviceOnline false from before this connection, publishing true again", msg.topic)
+    else:
         logger.warning("%s says serviceOnline false while running (late Last Will), publishing true again", msg.topic)
-        publish_service(online=True)
+    publish_service(online=True)
 
 
 def snapshot() -> dict:
