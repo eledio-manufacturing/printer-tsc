@@ -32,9 +32,20 @@ class ServiceConfig(BaseModel):
 
 class LoggingConfig(BaseModel):
     path: str | None = None
-    level: str = "DEBUG"
-    max_bytes: int = 1024 * 1024
+    # INFO + 10 MB: DEBUG logged every MQTT payload and status poll, and at 1 MB the
+    # rotated files covered only hours -- too little history, too many SD card writes.
+    level: str = "INFO"
+    max_bytes: int = 10 * 1024 * 1024
     backup_count: int = 5
+
+    @field_validator('level', mode='before')
+    @classmethod
+    def _valid_level(cls, v):
+        # setLevel() raises on an unknown name at startup; fail in config validation instead.
+        level = str(v).upper()
+        if level not in ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'):
+            raise ValueError(f"invalid logging level {v!r}, expected one of DEBUG, INFO, WARNING, ERROR, CRITICAL")
+        return level
 
 
 class TscPrinterConfig(BaseModel):
