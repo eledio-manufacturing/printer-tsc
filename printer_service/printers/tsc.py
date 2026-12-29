@@ -382,7 +382,7 @@ def read_extended(address: str, port: int, timeout: float = ESC_S_TIMEOUT) -> by
         return None
 
 
-def _fail_unless_esc_q_error(code: int, address: str, port: int) -> None:
+def _fail_unless_esc_q_error(ext: bytes, address: str, port: int) -> None:
     """An ESC!S error fails the round unless ESC!? shows the same error bits.
 
     Every label of the round passed its ESC!? check, so an error ESC!? also
@@ -392,12 +392,21 @@ def _fail_unless_esc_q_error(code: int, address: str, port: int) -> None:
     nothing of the round printed -- also when ESC!? shows another error (head
     opened after the round). ESC!? unanswered -> the round fails as
     unreachable (OSError), not as the ESC!S error: that may be a cached reading.
+
+    An "E" without a cause (TC300 fw 2.13) is covered by any ESC!? error: what
+    the TC300 sends in ESC!S for paper out / head open was never captured, and
+    if it is the same cause-less "E@@@" as for the missing ribbon, paper out
+    right after the last label would fail a printed round (reprint). The cost:
+    a missing ribbon together with another ESC!? error right after the round
+    is confirmed (and the TC300 reported a missing ribbon only once anyway).
     """
+    code = extended_error_code(ext)
     try:
         esc_q = query_status(address, port)
     except OSError as e:
         raise OSError(f"no ESC!? reply to cross-check ESC!S error {describe_status(code)}: {e}") from e
-    if not code & ~esc_q & STATUS_ERROR_MASK:
+    covered = esc_q & STATUS_ERROR_MASK if _causeless(ext) else not code & ~esc_q & STATUS_ERROR_MASK
+    if covered:
         logger.warning("ESC!S error %s also on ESC!? (0x%02x): it came after the round's labels, they stay confirmed",
                        describe_status(code), esc_q)
         return
@@ -429,9 +438,8 @@ def verify_after_print(address: str, port: int) -> None:
         except OSError as e:
             error = e
             continue
-        code = extended_error_code(ext)
-        if code & STATUS_ERROR_MASK:
-            _fail_unless_esc_q_error(code, address, port)
+        if extended_error_code(ext) & STATUS_ERROR_MASK:
+            _fail_unless_esc_q_error(ext, address, port)
         return
     # One miss per round, however many attempts: two back-to-back misses used
     # to give ESC!S up after one silent round and one more miss. A give-up here
@@ -439,7 +447,7 @@ def verify_after_print(address: str, port: int) -> None:
     _miss_esc_s(address, port, error, ESC_S_TIMEOUT)
     known = extended_error_code(_ext_last) if _ext_last is not None else 0
     if known & STATUS_ERROR_MASK:
-        _fail_unless_esc_q_error(known, address, port)
+        _fail_unless_esc_q_error(_ext_last, address, port)
         return
     # query_extended_status turns a silent printer (read timeout) into
     # ExtendedStatusUnsupported too; a printer that answered ESC!S before has it.
@@ -474,6 +482,12 @@ def extended_error_code(ext: bytes) -> int:
     if message == EXT_MESSAGE_ERROR and not code:
         code |= 0x80
     return code
+
+
+def _causeless(ext: bytes) -> bool:
+    """ESC!S "E" message with no error cause in bytes #3 / #4 (TC300 fw 2.13 "E@@@")."""
+    message, _warning, error3, error4 = ext
+    return message == EXT_MESSAGE_ERROR and not error3 & 0x3F and not any(error4 & bit for bit in EXT_ERROR4_BITS)
 
 
 def _read_line(s: socket.socket, terminators: bytes = b"\r\n", limit: int = 256) -> bytes:

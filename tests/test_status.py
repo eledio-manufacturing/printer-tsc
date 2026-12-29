@@ -578,11 +578,24 @@ def test_slow_esc_s_never_switches_the_ribbon_check_off(fake_tsc, monkeypatch):
 def test_esc_s_only_error_not_masked_by_another_esc_q_error(fake_tsc):
     from printer_service.printers import tsc
     fake_tsc.ext = b"E@@@"  # ribbon missing: other_error only on ESC!S
-    fake_tsc.code = 0x01  # head opened right after the round
+    fake_tsc.code = 0x00
+    with pytest.raises(tsc.PrinterStatusError):
+        tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+    fake_tsc.ext = b"E@A@"  # head overheat (byte #3 cause) is not covered by a paper out on ESC!?
+    fake_tsc.code = 0x04
     with pytest.raises(tsc.PrinterStatusError):
         tsc.verify_after_print("127.0.0.1", fake_tsc.port)
     fake_tsc.ext = b"@@@A"  # paper out on both: came after the labels, they stay confirmed
     fake_tsc.code = 0x04
+    tsc.verify_after_print("127.0.0.1", fake_tsc.port)
+
+
+@pytest.mark.parametrize("esc_q", [0x04, 0x01])  # paper out / head opened right after the last label
+def test_causeless_esc_s_error_covered_by_any_esc_q_error(fake_tsc, esc_q):
+    """TC300 ESC!S for paper out / head open never captured: a cause-less "E@@@" must not fail a printed round."""
+    from printer_service.printers import tsc
+    fake_tsc.ext = b"E@@@"
+    fake_tsc.code = esc_q
     tsc.verify_after_print("127.0.0.1", fake_tsc.port)
 
 
