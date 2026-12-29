@@ -130,6 +130,7 @@ MQTT on the existing broker connection. Broker: `mqtts://mqtt.eledio.org:8883` (
   - on every (re)connect: `{"topicName": "printer/eledio/lab/03", "serviceOnline": true, "serviceVersion": "0.1.0", "ts": "…"}`;
   - on graceful shutdown, before a clean disconnect: `{"topicName": "…", "serviceOnline": false, "ts": "…"}`;
   - MQTT Last Will (crash, network loss): `{"topicName": "…", "serviceOnline": false}` (no `ts`).
+  - The MQTT client id is fixed per topic, so a restarted or rebooted service takes its previous connection over and the broker sends that connection's will before the new `true`; a `serviceOnline: false` the running service still sees on its own `/service` is answered with `true` (MSS may see `false` then `true` within a second).
 - The Last Will is on `/service`, not on `/status`: the broker fixes the will's payload at CONNECT, so a will on `/status` would replace the last heartbeat with a snapshot from connect time and lose its `ts` / `lastSeen`. On `/service` the last real snapshot stays retained on `/status`, and MSS computes "Bez odezvy N min" from `status.ts`. Similar to the O2 SIM worker's `simcard/status` will (`BE/src/services/simCard.service.ts:116-157`).
 - After a reconnect the service publishes a fresh snapshot about 1 s after connecting, so a snapshot queued while offline never stays the retained one.
 
@@ -901,7 +902,8 @@ topic write printer/eledio/lab/03/result
 ```
 
 - A printer user must not write `<topicName>` (jobs) or `<topicName>/cmd`, and must not read other printers' topics. With one shared user for all printers this can't be enforced; per-printer users are required for that.
-- The Last Will topic `<topicName>/service` needs write access too (the broker checks it at CONNECT).
+- The Last Will topic `<topicName>/service` needs write access too (the broker checks it at CONNECT), and read access: the service subscribes to it to overwrite a late Last Will.
+- The client id is `printer-` + 15 hex characters (fixed per topic); a broker that restricts client ids must allow that pattern.
 - MSS needs: write `<topicName>` and `<topicName>/cmd`, read `<topicName>/status`, `/service`, `/result`, write retained `/status` and `/service` (delete). Under `printer/#` this is one rule.
 
 Verified on `tsc_03` (2026-12-06): the printer's MQTT user may publish `/status`, `/service`, `/result` and receive `/cmd`. Not verified: the MSS user's access to `/status`, `/service`, `/result`, `/cmd`, and that the `topicName` values in the MSS DB equal the deployed ones in §9.

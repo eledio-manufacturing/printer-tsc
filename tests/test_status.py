@@ -1,6 +1,7 @@
 """Spec §5: status snapshot on <topicName>/status."""
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -38,6 +39,35 @@ def test_publish_service_online_and_offline(client):
     topic, payload, qos, retain = client.published[-1]
     assert (topic, qos, retain) == (SERVICE_TOPIC, 1, True)
     assert payload == {"topicName": TOPIC, "serviceOnline": False, "ts": payload["ts"]}
+
+
+def test_client_id_fixed_per_topic():
+    a = status.client_id(TOPIC)
+    assert a == status.client_id(TOPIC) and a != status.client_id(TOPIC + "x")
+    assert len(a) <= 23 and all(c.isalnum() or c == "-" for c in a)
+
+
+def _service_msg(payload):
+    return SimpleNamespace(topic=SERVICE_TOPIC, payload=payload)
+
+
+def test_late_last_will_on_service_is_overwritten(client):
+    status.on_service_message(None, None, _service_msg(b'{"topicName": "t", "serviceOnline": false}'))
+    topic, payload, qos, retain = client.published[-1]
+    assert (topic, qos, retain) == (SERVICE_TOPIC, 1, True) and payload["serviceOnline"] is True
+
+
+def test_service_true_or_garbage_is_left_alone(client):
+    for raw in (b'{"serviceOnline": true}', b"", b"not json", b"[]"):
+        status.on_service_message(None, None, _service_msg(raw))
+    assert client.published == []
+
+
+def test_own_graceful_offline_is_not_healed(client):
+    status.publish_service(online=False)
+    n = len(client.published)
+    status.on_service_message(None, None, _service_msg(b'{"serviceOnline": false}'))
+    assert len(client.published) == n
 
 
 def test_status_publish_never_touches_will_or_service(client):

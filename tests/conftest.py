@@ -147,6 +147,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(status, "_last_flags", None)
     monkeypatch.setattr(status, "_probed", False)
     monkeypatch.setattr(status, "_restarting", False)
+    monkeypatch.setattr(status, "_service_stopping", False)
     monkeypatch.setattr(tsc, "_unsupported", set())
     monkeypatch.setattr(tsc, "_misses", {})
     monkeypatch.setattr(tsc, "_ext_last", None)

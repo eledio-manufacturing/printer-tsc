@@ -236,7 +236,7 @@ def test_mqtt_subscribes_cmd_separately(tsc_config, client):
     fake = SimpleNamespace(subscribe=lambda topics: subs.append(topics), will_set=client.will_set,
                            publish=client.publish)
     mqtt.on_connect(fake, tsc_config, None, SimpleNamespace(value=0), None)
-    assert subs == [[(TOPIC, 0), (f"{TOPIC}/cmd", 1)]]
+    assert subs == [[(TOPIC, 0), (f"{TOPIC}/cmd", 1), (f"{TOPIC}/service", 1)]]
 
 
 def test_on_connect_publishes_service_online(tsc_config, client):

@@ -155,6 +155,7 @@ def start(config: AppConfig, client) -> None:
     client.on_subscribe = mqtt.on_subscribe
     client.message_callback_add(sub=config.mqtt.topic, callback=mqtt.message_handle)
     client.message_callback_add(sub=commands.cmd_topic(config.mqtt.topic), callback=commands.handle)
+    client.message_callback_add(sub=status.service_topic(config.mqtt.topic), callback=status.on_service_message)
     client.user_data_set(userdata=config)
     client.reconnect_delay_set(min_delay=1, max_delay=30)
     # connect_async + retry_first_connection: a broker/network that isn't up yet
@@ -184,7 +185,8 @@ if __name__ == "__main__":
         worker_thread = threading.Thread(target=worker.print_worker, daemon=True)
         worker_thread.start()
 
-        client = mqtt_client.Client(mqtt_client.CallbackAPIVersion.VERSION2)
+        # Fixed id: the broker drops a previous connection of this printer at once (status.client_id).
+        client = mqtt_client.Client(mqtt_client.CallbackAPIVersion.VERSION2, client_id=status.client_id(config.mqtt.topic))
         client.tls_set(tls_version=ssl.PROTOCOL_TLS_CLIENT)
         client.username_pw_set(username=config.mqtt.auth.username, password=config.mqtt.auth.password)
         start(config, client)

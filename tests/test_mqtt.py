@@ -91,7 +91,8 @@ class StartupClient(FakeClient):
         self.connected_at = None
 
     def message_callback_add(self, sub, callback):
-        pass
+        self.callbacks = getattr(self, "callbacks", {})
+        self.callbacks[sub] = callback
 
     def user_data_set(self, userdata):
         pass
@@ -128,3 +129,14 @@ def test_unanswered_identity_query_uses_short_timeout(client, fake_tsc):
     assert elapsed < 2 * status.QUERY_TIMEOUT + 0.5
     payload = client.on(STATUS_TOPIC)[-1]
     assert payload["serial"] is None and payload["model"] == "TC300"
+
+
+def test_own_service_topic_subscribed_and_handled(tsc_config, monkeypatch):
+    monkeypatch.setattr(status, "poll_health", lambda interval: None)
+    client = StartupClient()
+    main.start(tsc_config, client)
+    assert client.callbacks[SERVICE_TOPIC] is status.on_service_message
+    subscribed = []
+    client.subscribe = subscribed.extend
+    mqtt.on_connect(client, tsc_config, None, OK, None)
+    assert (SERVICE_TOPIC, 1) in subscribed

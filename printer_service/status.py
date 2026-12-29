@@ -12,6 +12,7 @@ MQTT Last Will. The broker fixes the will at CONNECT; keeping it off `/status`
 means the last real snapshot (its `ts` / `lastSeen`) survives a crash and MSS
 computes the offline duration from `status.ts`.
 """
+import hashlib
 import json
 import logging
 import threading
@@ -74,6 +75,7 @@ _refresh = threading.Event()
 _client = None
 _topic: str | None = None
 _service_topic: str | None = None
+_service_stopping = False  # serviceOnline false was published (graceful stop): don't heal it
 _snapshot: dict = {}
 _last_flags: list[str] | None = None  # flags of the last reachable reading, for roll-change detection
 _probed = False  # a probe result was merged since startup (logs an unreachable printer at startup)
@@ -167,16 +169,51 @@ def init(client, cfg: AppConfig) -> None:
     client.will_set(_service_topic, service_payload(cfg.mqtt.topic, online=False), qos=1, retain=True)
 
 
+def client_id(topic_name: str) -> str:
+    """Fixed MQTT client id per topic (23 chars, MQTT 3.1.1 safe).
+
+    A random id per start let the broker keep the previous connection of a
+    hung or rebooted process until its keepalive ran out, then publish its
+    Last Will (serviceOnline false, retained) over the new instance's true:
+    MSS showed a running service as offline. With the same id the broker
+    takes the old session over at CONNECT and sends its will first.
+    """
+    return "printer-" + hashlib.sha1(topic_name.encode()).hexdigest()[:15]
+
+
 def publish_service(online: bool):
     """Publish `<topicName>/service` retained (QoS 1): true on (re)connect, false on graceful shutdown.
 
     Skipped while disconnected (see publish()).
     """
+    global _service_stopping
     with _lock:
+        if not online:
+            _service_stopping = True
         if _client is None or not _client.is_connected():
             return None
         client, topic, topic_name = _client, _service_topic, _snapshot["topicName"]
     return client.publish(topic, service_payload(topic_name, online, now_iso()), qos=1, retain=True)
+
+
+def on_service_message(client, userdata, msg) -> None:
+    """Our own `<topicName>/service`: a serviceOnline false while running is overwritten with true.
+
+    Covers any late Last Will of a previous connection (e.g. a broker that
+    still delivers it after the takeover) whatever the order on the broker.
+    Our own graceful false (shutdown) is left alone.
+    """
+    try:
+        payload = json.loads(msg.payload)
+    except ValueError:
+        return  # empty payload: retained message cleared
+    if not isinstance(payload, dict) or payload.get("serviceOnline") is not False:
+        return
+    with _lock:
+        stopping = _service_stopping
+    if not stopping:
+        logger.warning("%s says serviceOnline false while running (late Last Will), publishing true again", msg.topic)
+        publish_service(online=True)
 
 
 def snapshot() -> dict:

@@ -78,7 +78,9 @@ def on_connect(client, obj: AppConfig, connect_flags, reason_code, properties):
         _connected = True
         logger.info("MQTT: connected")
         # Print topic subscribed exactly, so <topic>/cmd needs its own subscription.
-        client.subscribe([(obj.mqtt.topic, 0), (commands.cmd_topic(obj.mqtt.topic), 1)])
+        # Own <topic>/service too: a late Last Will there is overwritten (status.on_service_message).
+        client.subscribe([(obj.mqtt.topic, 0), (commands.cmd_topic(obj.mqtt.topic), 1),
+                          (status.service_topic(obj.mqtt.topic), 1)])
         # Overwrites a Last Will the broker may have published for a previous connection.
         status.publish_service(online=True)
         # Not published inline: paho's replay of in-flight messages would land after it.
