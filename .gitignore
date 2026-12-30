@@ -241,5 +241,8 @@ cython_debug/
 
 config/config.yaml
 
+# Service consumable counters (printer_service/consumables.py)
+config/state.json
+config/state.json.tmp
 # Single-instance lock (main.py)
 config/.printer-tsc.lock
