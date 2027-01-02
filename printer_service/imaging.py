@@ -64,7 +64,15 @@ def text_label(width: int, height: int, lines: list[str]) -> Image.Image:
 
 
 def to_bitmap_bytes(img: Image.Image) -> bytes:
-    """Convert an L-mode image to 1-bit TSC bitmap bytes via a PCX round-trip."""
+    """Convert an L-mode image to 1-bit TSC bitmap bytes via a PCX round-trip.
+
+    Rows are padded to whole bytes with white: BITMAP prints the padding bits too, and
+    a 0 bit is black, so unpadded widths (106 px) got a black stripe right of the label."""
+    padded_w = (img.width + 7) // 8 * 8
+    if padded_w != img.width:
+        canvas = Image.new('L', (padded_w, img.height), color=255)
+        canvas.paste(img, (0, 0))
+        img = canvas
     fd, pcx_path = tempfile.mkstemp(suffix='.pcx')
     os.close(fd)
     try:
@@ -98,8 +106,7 @@ def compose_columns(images: list[Image.Image], gap_px: int) -> tuple[Image.Image
     n = len(images)
     h = images[0].height
     total_w = sum(img.width for img in images) + (n - 1) * gap_px
-    padded_w = (total_w + 7) // 8 * 8  # avoid black padding bits at row end
-    canvas = Image.new('L', (padded_w, h), color=255)
+    canvas = Image.new('L', (total_w, h), color=255)
     x = 0
     for img in images:
         canvas.paste(img, (x, 0))
